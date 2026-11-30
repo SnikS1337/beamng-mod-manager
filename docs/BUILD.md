@@ -70,6 +70,28 @@ UPDATE_SITE_FIXTURES=1 cargo test -p bmm-sources live_site_layouts -- --ignored 
 
 Старые fixtures не удаляются. Ответ `403` от Cloudflare помечается как ограничение доступа и не считается регрессом; для такого сайта страницу можно сохранить вручную в браузере по правилам `fixtures/README.md`.
 
+## Benchmark и quality gate поиска
+
+Fixture-first benchmark использует `fixtures/search/cases.json` и сохранённые
+реальные search/list/detail HTML. Обычный gate входит в `cargo test` и проверяет
+качество поиска без сети:
+
+```bash
+cargo test -p bmm-sources fixture_search_quality_gate -- --nocapture
+```
+
+Текущие пороги: P@10 = 1.0, recall групп = 1.0, MRR = 1.0, ложных склеек = 0,
+привязка страницы = 1.0, готовность detail = 1.0. URL recall — только диагностика:
+`newest_only` намеренно оставляет одну самую свежую карточку версии. Duplicate
+recall тоже диагностический: сопоставление дублей намеренно консервативное.
+
+Ручные метрики и baseline report остаются ignored и не заменяют gate:
+
+```bash
+cargo test -p bmm-sources search_benchmark -- --ignored --nocapture
+cargo test -p bmm-sources search_benchmark_baseline_report -- --ignored --nocapture
+```
+
 ## Если хост ARM64
 
 Если Rust установлен как `aarch64-pc-windows-msvc`, а MSVC ARM64-тулсета нет,

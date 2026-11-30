@@ -33,6 +33,7 @@ type Listener = (event: UpdatesEvent) => void;
 const listeners = new Set<Listener>();
 let mockSnapshot: UpdatesSnapshot = mockInitial();
 let mockModlandNeedsCheck = true;
+let mockModsfireNeedsCheck = true;
 let mockSources: UpdateSource[] = mockSourceReports();
 const mockUnfollowed: UpdateFinding[] = [];
 
@@ -161,6 +162,7 @@ function mockInitial(): UpdatesSnapshot {
     ],
     sites: [
       { id: "modland", displayName: "Modland", status: "human_check", tracked: 2, lastChecked: null, note: null },
+      { id: "modsfire", displayName: "ModsFire", status: "human_check", tracked: 1, lastChecked: null, note: null },
       { id: "modsgaming", displayName: "ModsGaming", status: "ok", tracked: 5, lastChecked: null, note: null },
       { id: "stmods", displayName: "STMods", status: "ok", tracked: 9, lastChecked: null, note: null },
       { id: "beamng", displayName: "Репозиторий BeamNG", status: "ok", tracked: 0, lastChecked: null, note: null },
@@ -182,6 +184,19 @@ function mockSourceReports(): UpdateSource[] {
       unreadable: 0,
       layoutChanged: false,
       note: mockModlandNeedsCheck ? "Сайт просит подтвердить, что вы человек." : null,
+      reach: null,
+    },
+    {
+      id: "modsfire",
+      displayName: "ModsFire",
+      status: mockModsfireNeedsCheck ? "needsHumanCheck" : "ok",
+      cardsFetched: 0,
+      feedPagesFetched: 0,
+      postponed: 0,
+      missing: 0,
+      unreadable: 0,
+      layoutChanged: false,
+      note: mockModsfireNeedsCheck ? "Сайт просит подтвердить, что вы человек." : null,
       reach: null,
     },
     {
@@ -420,25 +435,42 @@ export async function updatesRefollow(modId: string, source: string): Promise<Up
 }
 
 /** Сайты за Cloudflare: проверку «вы человек?» проходит человек в отдельном окне. */
-export const CHECK_SITES: Record<string, string> = { modland: "Modland", modhub: "ModHub" };
+export const CHECK_SITES: Record<string, string> = {
+  modland: "Modland",
+  modhub: "ModHub",
+  modsfire: "ModsFire",
+};
 
-/** «Пройти проверку» сайта (`modland`, `modhub`). `true` — сайт пустил программу. */
-export async function updatesOpenCheck(source: string): Promise<boolean> {
-  if (!isTauri()) {
-    await new Promise((resolve) => setTimeout(resolve, 900));
-    if (source === "modland") mockModlandNeedsCheck = false;
-    // Сайт пустил — и в сохранённом состоянии он больше не «просит проверку».
-    mockSnapshot.sites = mockSnapshot.sites?.map((site) =>
-      site.id === source && site.status === "human_check" ? { ...site, status: "ok", note: null } : site,
-    );
-    mockSources = mockSources.map((item) =>
-      item.id === source
-        ? { ...item, status: "ok", cardsFetched: 12, feedPagesFetched: 3, note: null }
-        : item,
-    );
-    return true;
+function mockCheckPassed(source: string): boolean {
+  const id = source.toLowerCase();
+  if (!Object.hasOwn(CHECK_SITES, id)) {
+    throw new Error("Этот сайт не просит проверку.");
   }
-  return invoke<boolean>("updates_open_check", { source });
+  if (id === "modland") mockModlandNeedsCheck = false;
+  if (id === "modsfire") mockModsfireNeedsCheck = false;
+  // Сайт пустил — и в сохранённом состоянии он больше не «просит проверку».
+  mockSnapshot.sites = mockSnapshot.sites?.map((site) =>
+    site.id === id && site.status === "human_check" ? { ...site, status: "ok", note: null } : site,
+  );
+  mockSources = mockSources.map((item) =>
+    item.id === id
+      ? { ...item, status: "ok", cardsFetched: 12, feedPagesFetched: 3, note: null }
+      : item,
+  );
+  return true;
+}
+
+/** «Пройти проверку» сайта. `true` — скрытый браузер подтвердил доступ. */
+export async function updatesOpenCheck(source: string): Promise<boolean> {
+  if (isTauri()) return invoke<boolean>("updates_open_check", { source });
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  return mockCheckPassed(source);
+}
+
+/** Повторить скрытую проверку после «я прошёл», не открывая ещё одно окно. */
+export async function updatesConfirmCheck(source: string): Promise<boolean> {
+  if (isTauri()) return invoke<boolean>("updates_confirm_check", { source });
+  return mockCheckPassed(source);
 }
 
 /** Какой сайт просит проверку по адресу страницы: для «Указать страницу». */
@@ -446,6 +478,7 @@ export function checkSiteOf(url: string): string {
   try {
     const host = new URL(url).hostname.toLowerCase();
     if (host === "modhub.us" || host.endsWith(".modhub.us")) return "modhub";
+    if (host === "modsfire.com" || host.endsWith(".modsfire.com")) return "modsfire";
   } catch {
     // Адрес ещё не дописан — по умолчанию Modland, как раньше.
   }

@@ -10,8 +10,10 @@ import type {
 } from "./generated.js";
 
 export type {
+  DownloadIdentity,
   DownloadJob,
   DownloadJobState,
+  DownloadOrigin,
   DownloadPanelEvent,
   DownloadProgress,
   DownloadRequest,
@@ -24,6 +26,7 @@ const DEMO: DownloadRequest = {
   pageUrl: "https://modsfire.com/abc123",
   previewUrl: null,
   role: "vehicle",
+  origin: null,
 };
 
 export async function downloadOpen(request: DownloadRequest): Promise<void> {

@@ -1,6 +1,8 @@
 //! Общий поиск: параллельный опрос сайтов, слияние дублей и карточки.
 
 #[cfg(test)]
+mod benchmark;
+#[cfg(test)]
 mod quality;
 mod query;
 pub mod relevance;
@@ -574,6 +576,7 @@ impl SearchService {
     }
 
     fn group_with(&self, listings: &[Listing], query: &str, order: GroupOrder) -> Vec<ModCard> {
+        let variants = query::variants(query);
         let mut unique = Vec::new();
         let mut seen = HashSet::new();
         for listing in listings {
@@ -648,9 +651,8 @@ impl SearchService {
             }
             let relevance = cluster
                 .iter()
-                .map(|&index| TitleNormalizer::similarity(query, &unique[index].title))
-                .fold(0.0_f64, f64::max)
-                + 0.05 * cluster.len().min(3) as f64;
+                .map(|&index| relevance::score(&variants, &unique[index]))
+                .fold(0.0_f64, f64::max);
             let kind = cluster
                 .iter()
                 .find_map(|&index| TitleParser::parse(&unique[index].title).kind)
@@ -678,6 +680,9 @@ impl SearchService {
                     .relevance
                     .partial_cmp(&left.relevance)
                     .unwrap_or(std::cmp::Ordering::Equal)
+                    // Cluster bonus — только tie-breaker: он не вытесняет более
+                    // точное совпадение исходного запроса.
+                    .then_with(|| right.listings.len().cmp(&left.listings.len()))
                     .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
             });
         }
@@ -764,7 +769,20 @@ impl Runner {
             return self.paused(source, status);
         }
         let mut last_error = None;
+        let mut last_resort = None;
         let started = Instant::now();
+        let success = |listings: Vec<Listing>| SourceRun {
+            report: SourceReport {
+                source_id: source.id().to_string(),
+                display_name: source.display_name().to_string(),
+                status: SourceStatus::Ok,
+                count: listings.len(),
+                note: None,
+                pending: false,
+                reach: None,
+            },
+            listings,
+        };
         for (index, query) in queries.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 break;
@@ -776,22 +794,29 @@ impl Runner {
             }
             match source.search(query, cancel) {
                 Ok(found) if !found.is_empty() => {
-                    let listings: Vec<Listing> = newest_only(found)
-                        .into_iter()
-                        .take(self.options.max_per_source)
-                        .collect();
-                    return SourceRun {
-                        report: SourceReport {
-                            source_id: source.id().to_string(),
-                            display_name: source.display_name().to_string(),
-                            status: SourceStatus::Ok,
-                            count: listings.len(),
-                            note: None,
-                            pending: false,
-                            reach: None,
-                        },
-                        listings,
-                    };
+                    let constrained = relevance::filter_constraints(query, found);
+                    if constrained.is_empty() {
+                        continue;
+                    }
+                    let ranked = relevance::rank(queries, newest_only(constrained));
+                    if ranked.is_empty() {
+                        continue;
+                    }
+                    // Непустая широкая выдача ещё не ответ: пробуем следующий
+                    // вариант запроса, пока не найдём listing с положительным score.
+                    if ranked
+                        .iter()
+                        .any(|listing| relevance::score(queries, listing) > 0.0)
+                    {
+                        let listings = ranked
+                            .into_iter()
+                            .take(self.options.max_per_source)
+                            .collect();
+                        return success(listings);
+                    }
+                    if last_resort.is_none() {
+                        last_resort = Some(ranked);
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -799,6 +824,13 @@ impl Runner {
                     break;
                 }
             }
+        }
+        if let Some(ranked) = last_resort {
+            let listings = ranked
+                .into_iter()
+                .take(self.options.max_per_source)
+                .collect();
+            return success(listings);
         }
         match last_error {
             Some(error) => SourceRun {
@@ -1876,6 +1908,313 @@ mod tests {
             None,
         );
         assert_eq!(response.cards[0].title, "Civic");
+    }
+
+    #[test]
+    fn search_ranks_before_limiting_per_source() {
+        let source = ScriptedSource::new("ranked", |_query, _cancel| {
+            Ok(vec![
+                listing("ranked", "weak", "BMW M8 CS", None),
+                listing("ranked", "exact", "BMW M8", None),
+            ])
+        });
+        let options = SearchOptions {
+            max_per_source: 1,
+            ..SearchOptions::default()
+        };
+
+        let response =
+            service_with(vec![source], options).search("bmw m8", &AtomicBool::new(false), None);
+
+        assert_eq!(response.listings.len(), 1);
+        assert_eq!(response.listings[0].source_id, "exact");
+    }
+
+    #[test]
+    fn search_relevance_variant_score_is_nonzero_and_original_wins() {
+        let fallback = listing("modland", "fallback", "LADA Niva", None);
+        let weak = listing("stmods", "weak", "Лада", None);
+        let exact = listing("modhub", "exact", "Лада Нива", None);
+
+        let cards = service().group(&[weak, fallback, exact], "Лада Нива");
+
+        assert_eq!(
+            cards
+                .iter()
+                .map(|card| card.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["modhub:exact", "modland:fallback", "stmods:weak"],
+            "вариант запроса должен участвовать в порядке карточек"
+        );
+        let fallback = cards
+            .iter()
+            .find(|card| card.id == "modland:fallback")
+            .unwrap();
+        let exact = cards.iter().find(|card| card.id == "modhub:exact").unwrap();
+        assert!(fallback.relevance > 0.0, "{fallback:?}");
+        assert!(
+            exact.relevance > fallback.relevance,
+            "{exact:?} {fallback:?}"
+        );
+    }
+
+    #[test]
+    fn search_relevance_model_constraint_uses_word_boundaries() {
+        let source = ScriptedSource::new("models", |_query, _cancel| {
+            Ok(vec![
+                listing("models", "e34", "BMW E34", None),
+                listing("models", "m3", "BMW M3 F80", None),
+                listing("models", "m5", "BMW M5 G90", None),
+                listing("models", "m80", "BMW M80", None),
+                listing("models", "xm8", "BMW XM8", None),
+                listing("models", "m8x", "BMW M8X", None),
+                listing("models", "title-only", "BMW M8 CS", None),
+                listing("models", "path-bmw-m8-cs", "BMW", None),
+            ])
+        });
+
+        let response = service_with(vec![source], SearchOptions::default()).search(
+            "bmw m8",
+            &AtomicBool::new(false),
+            None,
+        );
+
+        assert_eq!(
+            response
+                .listings
+                .iter()
+                .map(|listing| listing.source_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["title-only", "path-bmw-m8-cs"],
+            "model token ищется в title/path только с границами слова"
+        );
+    }
+
+    #[test]
+    fn search_constraint_filter_precedes_newest_only() {
+        let source = ScriptedSource::new("years", |_query, _cancel| {
+            let mut fresh = listing("years", "sienna_2023", "Toyota Sienna", None);
+            fresh.author = Some("Author".to_string());
+            fresh.updated_at = Some(moment("2026-01-01T00:00:00+00:00"));
+            let mut matching = listing("years", "sienna_2011_2018", "Toyota Sienna", None);
+            matching.author = Some("Author".to_string());
+            matching.updated_at = Some(moment("2020-01-01T00:00:00+00:00"));
+            Ok(vec![fresh, matching])
+        });
+
+        let response = service_with(vec![source], SearchOptions::default()).search(
+            "sienna 2011-2017",
+            &AtomicBool::new(false),
+            None,
+        );
+
+        assert_eq!(response.listings.len(), 1);
+        assert_eq!(response.listings[0].source_id, "sienna_2011_2018");
+    }
+
+    #[test]
+    fn search_relevance_year_range_requires_overlapping_range() {
+        let source = ScriptedSource::new("years", |_query, _cancel| {
+            Ok(vec![
+                listing("years", "exact", "Toyota Sienna 2011-2017", None),
+                listing("years", "overlap", "Toyota Sienna 2011-2018", None),
+                listing("years", "single", "Toyota Sienna 2017", None),
+                listing("years", "other", "Toyota Sienna 2023", None),
+                listing("years", "none", "Toyota Sienna", None),
+                listing(
+                    "years",
+                    "path_sienna_2011_2018",
+                    "Toyota Sienna Path Edition",
+                    None,
+                ),
+            ])
+        });
+
+        let response = service_with(vec![source], SearchOptions::default()).search(
+            "sienna 2011-2017",
+            &AtomicBool::new(false),
+            None,
+        );
+
+        assert_eq!(
+            response
+                .listings
+                .iter()
+                .map(|listing| listing.source_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["exact", "overlap", "path_sienna_2011_2018"],
+            "одиночный год не заменяет пересекающийся year range"
+        );
+    }
+
+    #[test]
+    fn search_relevance_without_distinctive_constraints_keeps_broad_results() {
+        let source = ScriptedSource::new("broad", |_query, _cancel| {
+            Ok(vec![
+                listing("broad", "sienna", "Toyota Sienna 2023", None),
+                listing("broad", "other", "Fresh Unrelated Mod", None),
+            ])
+        });
+
+        let response = service_with(vec![source], SearchOptions::default()).search(
+            "sienna",
+            &AtomicBool::new(false),
+            None,
+        );
+
+        assert_eq!(
+            response.listings.len(),
+            2,
+            "без constraints нет hard filter"
+        );
+    }
+
+    #[test]
+    fn search_relevance_relevant_result_survives_fresh_irrelevant_limit() {
+        let source = ScriptedSource::new("fresh", |_query, _cancel| {
+            let mut found = Vec::new();
+            for index in 0..30 {
+                let mut item = listing(
+                    "fresh",
+                    &format!("junk-{index}"),
+                    &format!("BMW M3 Fresh {index}"),
+                    None,
+                );
+                item.updated_at = Some(moment("2026-10-01T00:00:00+00:00"));
+                found.push(item);
+            }
+            let mut relevant = listing("fresh", "relevant", "BMW M8", None);
+            relevant.updated_at = Some(moment("2020-01-01T00:00:00+00:00"));
+            found.push(relevant);
+            Ok(found)
+        });
+        let options = SearchOptions {
+            max_per_source: 1,
+            ..SearchOptions::default()
+        };
+
+        let response =
+            service_with(vec![source], options).search("bmw m8", &AtomicBool::new(false), None);
+
+        assert_eq!(response.listings.len(), 1);
+        assert_eq!(response.listings[0].source_id, "relevant");
+    }
+
+    #[test]
+    fn search_relevance_useful_original_response_stops_after_one_call() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let source = ScriptedSource::new("fallback", move |_query, _cancel| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![listing("fallback", "exact", "Лада Нива", None)])
+        });
+
+        let response = service_with(vec![source], SearchOptions::default()).search(
+            "Лада Нива",
+            &AtomicBool::new(false),
+            None,
+        );
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(response.listings.len(), 1);
+        assert_eq!(response.listings[0].source_id, "exact");
+    }
+
+    #[test]
+    fn search_relevance_zero_score_response_tries_transliteration() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        let source = ScriptedSource::new("fallback", move |query, _cancel| {
+            seen.lock().unwrap().push(query.to_string());
+            match query {
+                "Лада Нива" => Ok(vec![listing(
+                    "fallback",
+                    "unrelated",
+                    "Fresh Unrelated Mod",
+                    None,
+                )]),
+                "lada niva" => Ok(vec![listing("fallback", "exact", "LADA Niva", None)]),
+                other => panic!("неожиданный вариант запроса: {other}"),
+            }
+        });
+
+        let response = service_with(vec![source], SearchOptions::default()).search(
+            "Лада Нива",
+            &AtomicBool::new(false),
+            None,
+        );
+
+        assert_eq!(*calls.lock().unwrap(), ["Лада Нива", "lada niva"]);
+        assert_eq!(response.listings.len(), 1);
+        assert_eq!(response.listings[0].source_id, "exact");
+    }
+
+    #[test]
+    fn search_relevance_returns_first_broad_last_resort_without_useful_variant() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let source = ScriptedSource::new("fallback", move |query, _cancel| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            if query == "Лада Нива" {
+                Ok(vec![listing(
+                    "fallback",
+                    "broad-original",
+                    "Fresh Mod",
+                    None,
+                )])
+            } else {
+                Ok(vec![listing(
+                    "fallback",
+                    "broad-translit",
+                    "Another Mod",
+                    None,
+                )])
+            }
+        });
+
+        let response = service_with(vec![source], SearchOptions::default()).search(
+            "Лада Нива",
+            &AtomicBool::new(false),
+            None,
+        );
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(response.listings.len(), 1);
+        assert_eq!(response.listings[0].source_id, "broad-original");
+    }
+
+    #[test]
+    fn search_relevance_cluster_size_only_breaks_relevance_ties() {
+        let mut single = listing("three", "single", "Honda Civic", None);
+        single.author = Some("Other".to_string());
+        single.size_bytes = Some(100);
+        let mut first = listing("one", "first", "Honda Civic", None);
+        first.author = Some("Author".to_string());
+        first.size_bytes = Some(100);
+        let mut second = listing("two", "second", "Honda Civic", None);
+        second.author = Some("Author".to_string());
+        second.size_bytes = Some(100);
+
+        let cards = service().group(&[single, first, second], "civic");
+
+        assert_eq!(cards.len(), 2, "{cards:?}");
+        assert_eq!(cards[0].listings.len(), 2, "{cards:?}");
+    }
+
+    #[test]
+    fn search_relevance_cluster_bonus_does_not_outrank_original_exact() {
+        let exact = listing("three", "exact", "Лада Нива", None);
+        let mut first = listing("one", "first", "LADA Niva", None);
+        first.author = Some("Author".to_string());
+        first.size_bytes = Some(100);
+        let mut second = listing("two", "second", "LADA Niva", None);
+        second.author = Some("Author".to_string());
+        second.size_bytes = Some(100);
+
+        let cards = service().group(&[first, second, exact], "Лада Нива");
+
+        assert_eq!(cards.len(), 2, "{cards:?}");
+        assert_eq!(cards[0].id, "three:exact", "{cards:?}");
     }
 
     #[test]

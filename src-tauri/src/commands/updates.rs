@@ -796,6 +796,12 @@ pub(crate) const CHECK_SITES: &[CheckSite] = &[
         home: "https://www.modhub.us/",
         host: "modhub.us",
     },
+    CheckSite {
+        id: bmm_sources::files::FILE_HOST_SOURCE,
+        name: "ModsFire",
+        home: "https://modsfire.com/",
+        host: "modsfire.com",
+    },
 ];
 
 pub(crate) fn check_site(id: &str) -> Result<CheckSite, AppError> {
@@ -877,12 +883,28 @@ pub(crate) async fn open_site_check(
 /// Проверка настоящим запросом программы: видимая страница могла пустить,
 /// а скрытый браузер всё ещё видеть заглушку. Тогда поиск запускать рано.
 async fn access_confirmed(state: &Arc<AppState>, site: CheckSite, url: url::Url) -> bool {
+    if !trusted_check_url(site, &url) {
+        return false;
+    }
     let Some(search) = state.search.clone() else {
         return false;
     };
     tauri::async_runtime::spawn_blocking(move || {
-        search.fetcher.reset_source(site.id, &url);
-        search.fetcher.get(site.id, &url).status == SourceStatus::Ok
+        // Recheck всегда идёт в транспорт, но сохраняет очередь/паузу хоста и не
+        // обходит Retry-After сайта. ModsFire использует общий profile/cookies.
+        let result = search
+            .fetcher
+            .recheck_source_if(site.id, &url, &|final_url| {
+                trusted_check_url(site, final_url)
+            });
+        let Some(response) = result.response.as_ref() else {
+            return false;
+        };
+        if !trusted_check_url(site, &url) || !trusted_check_url(site, &response.final_url) {
+            search.fetcher.restore_human_check(site.id, &url);
+            return false;
+        }
+        result.status == SourceStatus::Ok
     })
     .await
     .unwrap_or(false)
@@ -1034,13 +1056,22 @@ fn wait_for_check(app: &AppHandle, window: &WebviewWindow, token: &str, site: Ch
 /// а следующий поиск снова упирался в проверку — и так по кругу.
 pub(crate) fn check_url(site: CheckSite, home: url::Url, challenged: Option<url::Url>) -> url::Url {
     challenged
-        .filter(|url| {
-            url.host_str().is_some_and(|host| {
-                let host = host.to_ascii_lowercase();
-                host == site.host || host.ends_with(&format!(".{}", site.host))
-            })
-        })
+        .filter(|url| trusted_check_url(site, url))
         .unwrap_or(home)
+}
+
+fn trusted_check_url(site: CheckSite, url: &url::Url) -> bool {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.host_str().is_none()
+    {
+        return false;
+    }
+    url.host_str().is_some_and(|host| {
+        let host = host.to_ascii_lowercase();
+        host == site.host || host.ends_with(&format!(".{}", site.host))
+    })
 }
 
 fn same_page(current: Option<&url::Url>, target: &url::Url) -> bool {
@@ -1062,6 +1093,11 @@ fn page_passed(html: &str, token: &str, url: &url::Url, site: CheckSite) -> bool
 fn reset_check(state: &AppState, site: CheckSite) {
     if let Some(runtime) = &state.update {
         runtime.coordinator.resolve_human_check(site.id);
+    }
+    // Для ModsFire fetcher уже подтверждён в access_confirmed на challenged/home URL.
+    // Повторный reset на главной стёр бы свежий ответ скрытого браузера. У остальных
+    // сайтов сохраняем прежний путь: coordinator или, без него, reset на главной.
+    if site.id == bmm_sources::files::FILE_HOST_SOURCE || state.update.is_some() {
         return;
     }
     if let Some(search) = &state.search
@@ -1071,7 +1107,41 @@ fn reset_check(state: &AppState, site: CheckSite) {
     }
 }
 
-/// «Пройти проверку» для сайта за Cloudflare (Modland, ModHub).
+fn check_target(state: &AppState, site: CheckSite) -> Result<url::Url, AppError> {
+    let home: url::Url = site
+        .home
+        .parse()
+        .map_err(|_| AppError::new("url", "Некорректный адрес сайта."))?;
+    let challenged = state
+        .search
+        .as_ref()
+        .and_then(|search| search.fetcher.challenged_url(site.id));
+    Ok(check_url(site, home, challenged))
+}
+
+/// Повторная проверка после того, как человек прошёл CAPTCHA в уже открытом окне.
+/// Новое окно не создаём и другие сайты не перезапускаем.
+async fn confirm_check(state: &Arc<AppState>, site: CheckSite) -> bool {
+    let Ok(url) = check_target(state, site) else {
+        return false;
+    };
+    if !access_confirmed(state, site, url).await {
+        return false;
+    }
+    reset_check(state, site);
+    true
+}
+
+#[tauri::command]
+pub async fn updates_confirm_check(
+    state: tauri::State<'_, Arc<AppState>>,
+    source: String,
+) -> Result<bool, AppError> {
+    let site = check_site(&source)?;
+    Ok(confirm_check(state.inner(), site).await)
+}
+
+/// «Пройти проверку» для сайта за Cloudflare (Modland, ModHub, ModsFire).
 #[tauri::command]
 pub async fn updates_open_check(
     app: AppHandle,
@@ -1079,16 +1149,8 @@ pub async fn updates_open_check(
     source: String,
 ) -> Result<bool, AppError> {
     let site = check_site(&source)?;
-    let home: url::Url = site
-        .home
-        .parse()
-        .map_err(|_| AppError::new("url", "Некорректный адрес сайта."))?;
     let state = state.inner().clone();
-    let challenged = state
-        .search
-        .as_ref()
-        .and_then(|search| search.fetcher.challenged_url(site.id));
-    let url = check_url(site, home, challenged);
+    let url = check_target(&state, site)?;
     open_site_check(app, state, site, url).await
 }
 
@@ -1104,7 +1166,7 @@ mod tests {
     use super::auto::{contained, source_dto};
     use super::pages::{forget_lost, refollow, unfollow};
     use super::*;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::sync::{Mutex, mpsc};
 
     use chrono::TimeZone;
@@ -1112,15 +1174,19 @@ mod tests {
 
     use bmm_checks::coordinator::UpdateCoordinator;
     use bmm_domain::clock::system_clock;
-    use bmm_domain::library::{CheckState, InstalledMod, JsonLibraryStore};
+    use bmm_domain::library::{CheckState, InstalledMod, JsonLibraryStore, LibraryStore};
+    use bmm_domain::matches::MatchDecisionStore;
     use bmm_domain::models::Listing;
     use bmm_domain::paths::AppPaths;
     use bmm_domain::settings::AppSettings;
     use bmm_domain::settings_store::SettingsStore;
     use bmm_packs::cache::PreviewCache;
+    use bmm_sources::images::RemoteImageCache;
+    use bmm_sources::net::{FetchError, PageFetcher, PoliteFetcher, PoliteOptions, RawResponse};
+    use bmm_sources::search::{SearchOptions, SearchService};
     use bmm_sources::sources::{ModSource, SourceError};
 
-    use crate::state::UpdateRuntime;
+    use crate::state::{SearchRuntime, UpdateRuntime};
 
     fn state() -> (tempfile::TempDir, AppState) {
         let temp = tempfile::tempdir().unwrap();
@@ -1155,6 +1221,383 @@ mod tests {
             browse: Mutex::new(None),
         };
         (temp, state)
+    }
+
+    struct CheckFetcher {
+        responses: Mutex<VecDeque<(Url, RawResponse)>>,
+        calls: Mutex<Vec<Url>>,
+        conditional_calls: Mutex<Vec<Url>>,
+    }
+
+    impl CheckFetcher {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                responses: Mutex::new(VecDeque::new()),
+                calls: Mutex::new(Vec::new()),
+                conditional_calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn push_response(&self, url: Url, response: RawResponse) {
+            self.responses.lock().unwrap().push_back((url, response));
+        }
+
+        fn push(&self, url: Url, status: u16, text: String) {
+            self.push_response(
+                url.clone(),
+                RawResponse {
+                    status,
+                    text,
+                    final_url: url,
+                    retry_after: None,
+                    etag: None,
+                    last_modified: None,
+                },
+            );
+        }
+
+        fn take_calls(&self) -> Vec<Url> {
+            std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+
+        fn take_conditional_calls(&self) -> Vec<Url> {
+            std::mem::take(&mut *self.conditional_calls.lock().unwrap())
+        }
+    }
+
+    impl PageFetcher for CheckFetcher {
+        fn get(&self, url: &Url) -> Result<RawResponse, FetchError> {
+            self.calls.lock().unwrap().push(url.clone());
+            let (expected, response) = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("скрытый fetcher должен сделать ожидаемый запрос");
+            assert_eq!(&expected, url, "confirm-check обратился не к тому адресу");
+            Ok(response)
+        }
+
+        fn get_conditional(
+            &self,
+            url: &Url,
+            _etag: Option<&str>,
+            _last_modified: Option<&str>,
+        ) -> Result<RawResponse, FetchError> {
+            self.conditional_calls.lock().unwrap().push(url.clone());
+            self.get(url)
+        }
+    }
+
+    struct CheckEnv {
+        _temp: tempfile::TempDir,
+        state: Arc<AppState>,
+        fetcher: Arc<PoliteFetcher>,
+        fake: Arc<CheckFetcher>,
+        resets: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn check_env() -> CheckEnv {
+        check_env_with(Duration::ZERO, Duration::ZERO)
+    }
+
+    fn check_env_with(cache_ttl: Duration, pause: Duration) -> CheckEnv {
+        let (temp, mut state) = state();
+        let fake = CheckFetcher::new();
+        let fetcher = Arc::new(PoliteFetcher::new(
+            fake.clone(),
+            PoliteOptions {
+                pause,
+                jitter: Duration::ZERO,
+                retries: 0,
+                backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                cache_ttl,
+                cache_capacity: 8,
+                failure_limit: 3,
+                cooldown: Duration::from_secs(60),
+            },
+        ));
+        let service = Arc::new(SearchService::new(
+            Vec::new(),
+            Arc::new(|_| SourceStatus::Ok),
+            SearchOptions::default(),
+            None,
+        ));
+        state.search = Some(Arc::new(SearchRuntime {
+            fetcher: fetcher.clone(),
+            service,
+            matches: Arc::new(MatchDecisionStore::new(None, system_clock())),
+            previews: Arc::new(RemoteImageCache::new(
+                state.paths.root().join("search-previews"),
+            )),
+            sources: Arc::new(Vec::new()),
+        }));
+        let sources: Arc<Vec<Arc<dyn ModSource>>> = Arc::new(Vec::new());
+        let factory_sources = Arc::clone(&sources);
+        let store: Arc<dyn LibraryStore + Send + Sync> = state.library.clone();
+        let resets = Arc::new(Mutex::new(Vec::new()));
+        let reset_sink = Arc::clone(&resets);
+        let coordinator = Arc::new(
+            UpdateCoordinator::new(
+                store,
+                Arc::new(move || factory_sources.to_vec()),
+                system_clock(),
+            )
+            .with_reset_source(Arc::new(move |source| {
+                reset_sink.lock().unwrap().push(source.to_string());
+            })),
+        );
+        state.update = Some(Arc::new(UpdateRuntime {
+            coordinator,
+            enabled: Arc::new(Mutex::new(HashSet::new())),
+            sources,
+            page_cancel: Arc::new(AtomicBool::new(false)),
+            page_busy: Arc::new(AtomicBool::new(false)),
+            check_cancel: Arc::new(AtomicBool::new(false)),
+        }));
+        CheckEnv {
+            _temp: temp,
+            state: Arc::new(state),
+            fetcher,
+            fake,
+            resets,
+        }
+    }
+
+    fn seed_challenge(env: &CheckEnv, source: &str, url: &Url) {
+        env.fake.push(
+            url.clone(),
+            403,
+            format!(
+                "<html><head><title>Just a moment...</title></head><body>{}</body></html>",
+                "challenge ".repeat(100)
+            ),
+        );
+        assert_eq!(
+            env.fetcher.get(source, url).status,
+            SourceStatus::NeedsHumanCheck
+        );
+        env.state
+            .library
+            .set_source_status(source, bmm_domain::library::SourceStatus::NeedsHumanCheck);
+        env.fake.take_calls();
+    }
+
+    #[test]
+    fn confirm_check_uses_hidden_fetch_and_resets_only_modsfire() {
+        let env = check_env();
+        let site = check_site("modsfire").unwrap();
+        let challenged = Url::parse("https://modsfire.com/file/abc?from=download").unwrap();
+        let modland = Url::parse("https://www.modland.net/search/bmw").unwrap();
+        seed_challenge(&env, "modsfire", &challenged);
+        seed_challenge(&env, "modland", &modland);
+        // Короткий ответ прошёл бы не по DOM-длине, но подтверждается именно fetcher.
+        env.fake.push(challenged.clone(), 200, "ok".to_string());
+
+        let confirmed = tauri::async_runtime::block_on(confirm_check(&env.state, site));
+
+        assert!(confirmed);
+        assert_eq!(env.fake.take_calls(), vec![challenged.clone()]);
+        assert_eq!(env.fetcher.status_of("modsfire"), SourceStatus::Ok);
+        assert_eq!(
+            env.fetcher.status_of("modland"),
+            SourceStatus::NeedsHumanCheck
+        );
+        assert_eq!(env.fetcher.challenged_url("modsfire"), None);
+        assert_eq!(env.fetcher.challenged_url("modland"), Some(modland));
+        assert_eq!(
+            env.state.library.source_status("modsfire"),
+            bmm_domain::library::SourceStatus::Ok
+        );
+        assert_eq!(
+            env.state.library.source_status("modland"),
+            bmm_domain::library::SourceStatus::NeedsHumanCheck
+        );
+        assert_eq!(&*env.resets.lock().unwrap(), &["modsfire".to_string()]);
+    }
+
+    #[test]
+    fn confirm_check_keeps_modsfire_challenge_when_hidden_fetch_is_blocked() {
+        let env = check_env();
+        let site = check_site("modsfire").unwrap();
+        let challenged = Url::parse("https://modsfire.com/file/still-blocked").unwrap();
+        seed_challenge(&env, "modsfire", &challenged);
+        env.fake.push(
+            challenged.clone(),
+            403,
+            format!(
+                "<html><head><title>Just a moment...</title></head><body>{}</body></html>",
+                "still challenge ".repeat(100)
+            ),
+        );
+
+        let confirmed = tauri::async_runtime::block_on(confirm_check(&env.state, site));
+
+        assert!(!confirmed);
+        assert_eq!(env.fake.take_calls(), vec![challenged.clone()]);
+        assert_eq!(
+            env.fetcher.status_of("modsfire"),
+            SourceStatus::NeedsHumanCheck
+        );
+        assert_eq!(env.fetcher.challenged_url("modsfire"), Some(challenged));
+        assert_eq!(
+            env.state.library.source_status("modsfire"),
+            bmm_domain::library::SourceStatus::NeedsHumanCheck
+        );
+        assert!(env.resets.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn confirm_check_rechecks_warmed_cache_with_one_fresh_transport_call() {
+        let env = check_env_with(Duration::from_secs(60), Duration::ZERO);
+        let site = check_site("modsfire").unwrap();
+        let home: Url = site.home.parse().unwrap();
+        let other = Url::parse("https://modsfire.com/other").unwrap();
+        env.fake
+            .push(other.clone(), 200, "other cached page".to_string());
+        assert_eq!(env.fetcher.get("other", &other).status, SourceStatus::Ok);
+        env.fake.push_response(
+            home.clone(),
+            RawResponse {
+                status: 200,
+                text: "old cached page".to_string(),
+                final_url: home.clone(),
+                retry_after: None,
+                etag: Some("\"old\"".to_string()),
+                last_modified: None,
+            },
+        );
+        assert_eq!(env.fetcher.get("modsfire", &home).status, SourceStatus::Ok);
+        env.fake.take_calls();
+        env.fake.push(home.clone(), 200, "fresh page".to_string());
+
+        let confirmed = tauri::async_runtime::block_on(confirm_check(&env.state, site));
+
+        assert!(confirmed);
+        assert_eq!(env.fake.take_calls(), vec![home.clone()]);
+        assert!(env.fake.take_conditional_calls().is_empty());
+        let fresh = env.fetcher.get("modsfire", &home);
+        assert_eq!(fresh.response.unwrap().text, "fresh page");
+        assert!(env.fake.take_calls().is_empty(), "свежий ответ запомнен");
+
+        let other = env.fetcher.get("other", &other);
+        assert_eq!(other.response.unwrap().text, "other cached page");
+        assert!(
+            env.fake.take_calls().is_empty(),
+            "confirm не должен очищать глобальный кэш"
+        );
+    }
+
+    #[test]
+    fn confirm_check_keeps_challenge_when_fresh_recheck_has_a_site_error() {
+        let env = check_env();
+        let site = check_site("modsfire").unwrap();
+        let challenged = Url::parse("https://modsfire.com/file/abc?from=download").unwrap();
+        seed_challenge(&env, "modsfire", &challenged);
+        env.fake
+            .push(challenged.clone(), 500, "server error".to_string());
+
+        let confirmed = tauri::async_runtime::block_on(confirm_check(&env.state, site));
+
+        assert!(!confirmed);
+        assert_eq!(env.fake.take_calls(), vec![challenged.clone()]);
+        assert_eq!(
+            env.fetcher.status_of("modsfire"),
+            SourceStatus::NeedsHumanCheck
+        );
+        assert_eq!(env.fetcher.challenged_url("modsfire"), Some(challenged));
+    }
+
+    #[test]
+    fn confirm_check_respects_site_retry_after_instead_of_resetting_the_host() {
+        let env = check_env();
+        let site = check_site("modsfire").unwrap();
+        let home: Url = site.home.parse().unwrap();
+        env.fake.push_response(
+            home.clone(),
+            RawResponse {
+                status: 503,
+                text: "busy".to_string(),
+                final_url: home.clone(),
+                retry_after: Some(Duration::from_secs(60)),
+                etag: None,
+                last_modified: None,
+            },
+        );
+        assert_eq!(
+            env.fetcher.get("modsfire", &home).status,
+            SourceStatus::Unavailable
+        );
+        env.fake.take_calls();
+        env.fake.push(home.clone(), 200, "too early".to_string());
+
+        let confirmed = tauri::async_runtime::block_on(confirm_check(&env.state, site));
+
+        assert!(!confirmed, "Retry-After сайта обходить нельзя");
+        assert!(env.fake.take_calls().is_empty(), "транспорт не вызываем");
+        assert_eq!(env.fetcher.status_of("modsfire"), SourceStatus::Unavailable);
+        assert!(
+            env.fetcher
+                .message_of("modsfire")
+                .unwrap()
+                .contains("подождать")
+        );
+    }
+
+    #[test]
+    fn confirm_check_keeps_the_host_pause_between_requests() {
+        let env = check_env_with(Duration::ZERO, Duration::from_millis(400));
+        let site = check_site("modsfire").unwrap();
+        let home: Url = site.home.parse().unwrap();
+        seed_challenge(&env, "modsfire", &home);
+        env.fake.push(home.clone(), 200, "fresh page".to_string());
+
+        let started = Instant::now();
+        let confirmed = tauri::async_runtime::block_on(confirm_check(&env.state, site));
+        let elapsed = started.elapsed();
+
+        assert!(confirmed);
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "recheck должен ждать общую паузу хоста: {elapsed:?}"
+        );
+        assert_eq!(env.fake.take_calls(), vec![home]);
+    }
+
+    #[test]
+    fn confirm_check_bypasses_our_failure_cooldown() {
+        let env = check_env();
+        let site = check_site("modsfire").unwrap();
+        let home: Url = site.home.parse().unwrap();
+        for _ in 0..3 {
+            env.fake.push(home.clone(), 500, "server error".to_string());
+            assert_eq!(
+                env.fetcher.get("modsfire", &home).status,
+                SourceStatus::Unavailable
+            );
+        }
+        env.fake.take_calls();
+        env.fake.push(home.clone(), 200, "fresh page".to_string());
+
+        assert!(tauri::async_runtime::block_on(confirm_check(
+            &env.state, site
+        )));
+        assert_eq!(env.fake.take_calls(), vec![home]);
+    }
+
+    #[test]
+    fn access_confirmed_does_not_turn_a_site_error_into_a_human_check() {
+        let env = check_env();
+        let site = check_site("modsfire").unwrap();
+        let home: Url = site.home.parse().unwrap();
+        env.fake.push(home.clone(), 500, "server error".to_string());
+
+        assert!(!tauri::async_runtime::block_on(access_confirmed(
+            &env.state, site, home,
+        )));
+        assert_eq!(env.fetcher.status_of("modsfire"), SourceStatus::Ok);
+        assert_eq!(env.fetcher.challenged_url("modsfire"), None);
     }
 
     struct BlockingSource {
@@ -1596,6 +2039,130 @@ mod tests {
     }
 
     #[test]
+    fn modsfire_is_registered_as_the_file_host_check_site() {
+        let site = check_site(bmm_sources::files::FILE_HOST_SOURCE).unwrap();
+        assert_eq!(site.id, "modsfire");
+        assert_eq!(site.name, "ModsFire");
+        assert_eq!(site.home, "https://modsfire.com/");
+        assert_eq!(site.host, "modsfire.com");
+    }
+
+    #[test]
+    fn modsfire_check_accepts_only_its_own_host() {
+        let site = check_site("modsfire").unwrap();
+        let home: Url = site.home.parse().unwrap();
+        let challenged: Url = "https://modsfire.com/v62ZYDuU3xMxZzA?ref=download"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            check_url(site, home.clone(), Some(challenged.clone())),
+            challenged
+        );
+        assert_eq!(check_url(site, home.clone(), None), home.clone());
+        for foreign in [
+            "https://www.modland.net/search/bmw",
+            "https://evilmodsfire.com/file",
+            "https://modsfire.com.evil.example/file",
+        ] {
+            assert_eq!(
+                check_url(site, home.clone(), Some(Url::parse(foreign).unwrap())),
+                home,
+                "чужой challenged URL не открываем: {foreign}"
+            );
+        }
+        let page = format!("<html><body>{}</body></html>", "ModsFire ".repeat(30));
+        assert!(page_passed(&page, "bmm-check-1", &challenged, site));
+        assert!(!page_passed(
+            &page,
+            "bmm-check-1",
+            &Url::parse("https://www.modland.net/").unwrap(),
+            site
+        ));
+    }
+
+    #[test]
+    fn trusted_check_url_requires_https_without_credentials_and_keeps_query() {
+        let site = check_site("modsfire").unwrap();
+        let valid =
+            Url::parse("https://download.modsfire.com/file/abc?from=download&token=a%2Fb").unwrap();
+        assert!(trusted_check_url(site, &valid));
+        assert_eq!(valid.query(), Some("from=download&token=a%2Fb"));
+
+        for untrusted in [
+            "http://modsfire.com/file/abc?from=download",
+            "https://user:password@modsfire.com/file/abc",
+            "https://user@modsfire.com/file/abc",
+            "https://modsfire.com.evil.example/file/abc",
+        ] {
+            assert!(
+                !trusted_check_url(site, &Url::parse(untrusted).unwrap()),
+                "недоверенный URL принят: {untrusted}"
+            );
+        }
+    }
+
+    #[test]
+    fn access_confirmed_rejects_foreign_final_and_restores_challenge() {
+        let env = check_env();
+        let site = check_site("modsfire").unwrap();
+        let challenged = Url::parse("https://modsfire.com/file/abc?from=download").unwrap();
+        seed_challenge(&env, "modsfire", &challenged);
+        env.fake.push_response(
+            challenged.clone(),
+            RawResponse {
+                status: 200,
+                text: "foreign redirect".to_string(),
+                final_url: Url::parse("https://evil.example/file/abc").unwrap(),
+                retry_after: None,
+                etag: None,
+                last_modified: None,
+            },
+        );
+
+        let confirmed =
+            tauri::async_runtime::block_on(access_confirmed(&env.state, site, challenged.clone()));
+
+        assert!(!confirmed, "чужой final URL не подтверждает доступ");
+        assert_eq!(env.fake.take_calls(), vec![challenged.clone()]);
+        assert_eq!(
+            env.fetcher.status_of("modsfire"),
+            SourceStatus::NeedsHumanCheck
+        );
+        assert_eq!(env.fetcher.challenged_url("modsfire"), Some(challenged));
+        assert_eq!(
+            env.state.library.source_status("modsfire"),
+            bmm_domain::library::SourceStatus::NeedsHumanCheck
+        );
+    }
+
+    #[test]
+    fn access_confirmed_accepts_trusted_final_with_query() {
+        let env = check_env();
+        let site = check_site("modsfire").unwrap();
+        let challenged = Url::parse("https://modsfire.com/file/abc?from=download").unwrap();
+        seed_challenge(&env, "modsfire", &challenged);
+        env.fake.push_response(
+            challenged.clone(),
+            RawResponse {
+                status: 200,
+                text: "ok".to_string(),
+                final_url: Url::parse(
+                    "https://download.modsfire.com/file/abc?from=download&token=fresh",
+                )
+                .unwrap(),
+                retry_after: None,
+                etag: None,
+                last_modified: None,
+            },
+        );
+
+        assert!(tauri::async_runtime::block_on(access_confirmed(
+            &env.state, site, challenged,
+        )));
+        assert_eq!(env.fake.take_calls().len(), 1);
+    }
+
+    #[test]
     fn same_page_is_reloaded_instead_of_navigated() {
         let target = url::Url::parse("https://www.modland.net/").unwrap();
         assert!(same_page(Some(&target), &target));
@@ -1821,16 +2388,21 @@ mod tests {
         // не пройти.
         let modland = check_site("modland").unwrap();
         let modhub = check_site("modhub").unwrap();
+        let modsfire = check_site("modsfire").unwrap();
         assert_ne!(check_label(modland), check_label(modhub));
+        assert_ne!(check_label(modland), check_label(modsfire));
+        assert_ne!(check_label(modhub), check_label(modsfire));
         let first = claim_check(modland).expect("Modland свободен");
         let second = claim_check(modhub).expect("ModHub можно проходить параллельно");
+        let third = claim_check(modsfire).expect("ModsFire можно проходить параллельно");
         assert!(
-            claim_check(modland).is_none(),
+            claim_check(modsfire).is_none(),
             "второе окно того же сайта не открываем"
         );
         drop(first);
         assert!(claim_check(modland).is_some(), "окно закрыли — снова можно");
         drop(second);
+        drop(third);
     }
 
     #[test]

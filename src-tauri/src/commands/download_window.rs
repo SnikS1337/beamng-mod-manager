@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, TryLockError};
 
 use serde::{Deserialize, Serialize};
 use tauri::webview::{DownloadEvent, NewWindowResponse};
@@ -28,6 +28,26 @@ const SITE_SIDE_SPACE_NARROW: f64 = 360.0;
 /// Сверху (шапка и адрес) и снизу (подпись) от страницы.
 const SITE_VERTICAL_SPACE: f64 = 176.0;
 
+/// Откуда человек начал загрузку: карточка выдачи, страница и известный оффер.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadOrigin {
+    pub source: String,
+    pub source_id: String,
+    pub card_id: String,
+    pub page_url: String,
+    #[serde(default)]
+    pub offer_url: Option<String>,
+    #[serde(default)]
+    pub offer_host: Option<String>,
+    #[serde(default)]
+    pub file_id: Option<String>,
+    #[serde(default)]
+    pub expected_file_name: Option<String>,
+    #[serde(default)]
+    pub expected_size_bytes: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadRequest {
@@ -44,6 +64,10 @@ pub struct DownloadRequest {
     #[serde(default)]
     #[ts(optional)]
     pub mod_id: Option<String>,
+    /// Есть только у загрузок из поиска; обновления и старые вызовы работают без него.
+    #[serde(default)]
+    #[ts(type = "DownloadOrigin | null")]
+    pub origin: Option<DownloadOrigin>,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -62,12 +86,21 @@ static BATCH: Mutex<Vec<DownloadRequest>> = Mutex::new(Vec::new());
 /// пока качается прошлый. У каждой свой мод, свой ход и свой итог.
 static JOBS: LazyLock<Mutex<Jobs>> = LazyLock::new(|| Mutex::new(Jobs::default()));
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub enum DownloadJobState {
     Downloading,
     Done,
     Failed,
+}
+
+/// Совпал ли хост исходного адреса запроса с ожидаемым из выдачи.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum DownloadIdentity {
+    Matched,
+    Unverified,
+    Mismatch,
 }
 
 /// Загрузка окна: файл, мод, ради которого она началась, и чем кончилась.
@@ -77,9 +110,113 @@ pub struct DownloadJob {
     pub path: String,
     pub file_name: String,
     pub request: Option<DownloadRequest>,
+    /// Исходный адрес запроса загрузки. WebView2 и Tauri не сообщают final response URL.
+    pub actual_url: Option<String>,
+    pub identity: DownloadIdentity,
     pub state: DownloadJobState,
     pub error: Option<String>,
     pub id: u64,
+}
+
+fn normalized_host(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let url = Url::parse(raw)
+        .or_else(|_| Url::parse(&format!("https://{raw}")))
+        .ok()?;
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+fn actual_host(url: &Url) -> Option<String> {
+    url.host_str().and_then(normalized_host).or_else(|| {
+        (url.scheme() == "blob")
+            .then(|| Url::parse(url.path()).ok())
+            .flatten()
+            .and_then(|nested| nested.host_str().and_then(normalized_host))
+    })
+}
+
+fn contains_file_id(url: &Url, file_id: &str) -> bool {
+    url.path_segments()
+        .is_some_and(|mut segments| segments.any(|segment| segment == file_id))
+        || url.query_pairs().any(|(_, value)| value == file_id)
+}
+
+fn is_source_relay(origin: &DownloadOrigin, actual: &Url) -> bool {
+    let source_host = Url::parse(&origin.page_url)
+        .ok()
+        .and_then(|page| actual_host(&page));
+    if source_host.as_deref() != actual_host(actual).as_deref() {
+        return false;
+    }
+    let path = actual.path().trim_end_matches('/');
+    if matches!(path, "/mod/download" | "/download" | "/download_file.php") {
+        return true;
+    }
+    let parts: Vec<&str> = actual
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.is_empty())
+        .collect();
+    parts.len() == 2 && parts[0] == "download"
+}
+
+/// Проверка хоста исходного запроса: релей через страницу или известный файлообменник
+/// ещё не доказывает подмену, поэтому такой шаг остаётся непроверенным.
+fn identify(origin: Option<&DownloadOrigin>, actual_url: Option<&str>) -> DownloadIdentity {
+    let (Some(origin), Some(actual_url)) = (origin, actual_url) else {
+        return DownloadIdentity::Unverified;
+    };
+    let has_offer = [&origin.offer_url, &origin.offer_host, &origin.file_id]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.trim().is_empty());
+    if !has_offer {
+        return DownloadIdentity::Unverified;
+    }
+    let Ok(actual) = Url::parse(actual_url) else {
+        return DownloadIdentity::Unverified;
+    };
+    let Some(host) = actual_host(&actual) else {
+        return DownloadIdentity::Unverified;
+    };
+    if is_source_relay(origin, &actual)
+        || bmm_domain::hosts::host_matches(&actual, bmm_domain::hosts::KNOWN_FILE_HOSTS)
+    {
+        return DownloadIdentity::Unverified;
+    }
+    if origin
+        .offer_url
+        .as_deref()
+        .and_then(|raw| Url::parse(raw).ok())
+        .is_some_and(|expected| expected == actual)
+    {
+        return DownloadIdentity::Matched;
+    }
+    if origin
+        .offer_host
+        .as_deref()
+        .and_then(normalized_host)
+        .is_some_and(|expected| host == expected)
+    {
+        return DownloadIdentity::Matched;
+    }
+    if origin
+        .file_id
+        .as_deref()
+        .is_some_and(|file_id| !file_id.is_empty() && contains_file_id(&actual, file_id))
+    {
+        return DownloadIdentity::Matched;
+    }
+    let source_host = Url::parse(&origin.page_url)
+        .ok()
+        .and_then(|page| actual_host(&page));
+    if source_host.as_deref() == Some(host.as_str()) {
+        return DownloadIdentity::Unverified;
+    }
+    DownloadIdentity::Mismatch
 }
 
 /// Сколько закончившихся загрузок помнить: панели хватает, память не растёт.
@@ -97,6 +234,12 @@ static REGISTRATION_GATE: Mutex<()> = Mutex::new(());
 static NEXT_NAV_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_NAV_ID: AtomicU64 = AtomicU64::new(0);
 static CURRENT_SITE: Mutex<Option<String>> = Mutex::new(None);
+/// Активация новой страницы и terminal cleanup идут одним порядком: terminal event
+/// не может проскочить между сменой `ACTIVE_NAV_ID` и сохранением старой страницы.
+static SITE_LIFECYCLE_GATE: Mutex<()> = Mutex::new(());
+/// Скрытые страницы, которые ещё скачивают файлы. Закрываются после последнего итога.
+static RETAINED_SITE_LABELS: LazyLock<Mutex<HashMap<u64, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 static DOWNLOAD_SESSIONS: LazyLock<Mutex<HashMap<String, DownloadOwnership>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static SITE_DOWNLOADS: LazyLock<Mutex<HashMap<u64, Vec<SiteDownload>>>> =
@@ -116,9 +259,22 @@ struct DownloadOwnership {
 }
 
 #[derive(Debug, Clone)]
-struct SiteDownload {
-    path: PathBuf,
-    url: Url,
+pub(crate) struct SiteDownload {
+    pub(crate) path: PathBuf,
+    pub(crate) url: Url,
+    pub(crate) job_id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SiteSwitchAction {
+    Retain,
+    Close,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DownloadRequestDecision {
+    Accept,
+    Rejected,
 }
 
 #[derive(Debug, Clone)]
@@ -161,7 +317,16 @@ pub(crate) struct Jobs {
 
 impl Jobs {
     /// Окно начало качать файл для этого мода. Тот же путь — новая загрузка.
-    fn start(&mut self, path: &Path, request: Option<DownloadRequest>) -> u64 {
+    fn start(
+        &mut self,
+        path: &Path,
+        request: Option<DownloadRequest>,
+        actual_url: Option<String>,
+    ) -> u64 {
+        let identity = identify(
+            request.as_ref().and_then(|request| request.origin.as_ref()),
+            actual_url.as_deref(),
+        );
         let key = path_key(path);
         self.items
             .retain(|job| path_key(Path::new(&job.path)) != key);
@@ -186,10 +351,32 @@ impl Jobs {
                 .unwrap_or_default(),
             path: path.display().to_string(),
             request,
+            actual_url,
+            identity,
             state: DownloadJobState::Downloading,
             error: None,
         });
         id
+    }
+
+    /// Адрес запроса может прийти после начала загрузки; старую попытку под тем же
+    /// путём не меняем.
+    fn observe_url(&mut self, path: &Path, actual_url: &str, expected_job_id: Option<u64>) {
+        let key = path_key(path);
+        let Some(job) = self.items.iter_mut().find(|job| {
+            path_key(Path::new(&job.path)) == key
+                && job.state == DownloadJobState::Downloading
+                && expected_job_id.is_none_or(|expected| job.id == expected)
+        }) else {
+            return;
+        };
+        job.identity = identify(
+            job.request
+                .as_ref()
+                .and_then(|request| request.origin.as_ref()),
+            Some(actual_url),
+        );
+        job.actual_url = Some(actual_url.to_string());
     }
 
     /// Загрузка кончилась. `None` — файл не наш или его итог уже записан: второй
@@ -254,6 +441,32 @@ fn jobs() -> std::sync::MutexGuard<'static, Jobs> {
     JOBS.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+/// Исходный адрес запроса из события: меняет только принадлежащую этой попытке загрузку.
+/// Без известного `job_id` владельца по одному path/session/nav не угадываем.
+pub(crate) fn note_actual_url(
+    path: &Path,
+    actual_url: &str,
+    session_id: u64,
+    nav_id: u64,
+    expected_job_id: Option<u64>,
+) {
+    let Some(expected_job_id) = expected_job_id else {
+        return;
+    };
+    let belongs = DOWNLOAD_SESSIONS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&path_key(path))
+        .is_some_and(|owner| {
+            owner.session_id == session_id
+                && owner.nav_id == nav_id
+                && owner.job_id == expected_job_id
+        });
+    if belongs {
+        jobs().observe_url(path, actual_url, Some(expected_job_id));
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InactiveRemoval {
     Removed,
@@ -277,18 +490,20 @@ fn remove_inactive_download(path: &Path, expected_id: u64, jobs: &Jobs) -> Inact
     }
 }
 
-pub(crate) fn cleanup_failed_download(path: &Path) {
-    let key = path_key(path);
-    let Some(id) = jobs()
-        .snapshot()
-        .into_iter()
-        .rev()
-        .find(|job| path_key(Path::new(&job.path)) == key && job.state == DownloadJobState::Failed)
-        .map(|job| job.id)
-    else {
+pub(crate) fn cleanup_failed_download(path: &Path, expected_job_id: Option<u64>) {
+    let Some(expected_job_id) = expected_job_id else {
         return;
     };
-    let _ = remove_inactive_download(path, id, &jobs());
+    let jobs = jobs();
+    let key = path_key(path);
+    if !jobs.items.iter().any(|job| {
+        job.id == expected_job_id
+            && path_key(Path::new(&job.path)) == key
+            && job.state == DownloadJobState::Failed
+    }) {
+        return;
+    }
+    let _ = remove_inactive_download(path, expected_job_id, &jobs);
 }
 
 /// Список загрузок — панели окна и главному окну: там видно, что что-то качается.
@@ -453,6 +668,10 @@ fn clear_session_locked(
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
+    RETAINED_SITE_LABELS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
     DOWNLOAD_REGISTRATIONS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -486,13 +705,15 @@ fn clear_session_for_test(expected: u64) -> bool {
 fn cancel_download_list(
     app: &AppHandle,
     unfinished: Vec<(PathBuf, u64)>,
-    site_label: Option<String>,
+    site_labels: Vec<String>,
 ) {
     if unfinished.is_empty() {
         return;
     }
-    if let Some(site) = site_label.and_then(|label| app.get_webview(&label)) {
-        crate::commands::download_progress::cancel_all(&site);
+    for label in site_labels {
+        if let Some(site) = app.get_webview(&label) {
+            crate::commands::download_progress::cancel_all(&site);
+        }
     }
     // WebView2 обычно сам удаляет оборванный файл; если он ещё держит его, пробуем
     // ещё несколько раз. Новую загрузку с тем же путём не удаляем: её id другой.
@@ -520,12 +741,29 @@ fn cancel_download_list(
     });
 }
 
-pub(crate) fn cancel_downloads(app: &AppHandle) {
-    let site_label = CURRENT_SITE
+fn active_site_labels() -> Vec<String> {
+    let mut labels = Vec::new();
+    let current = CURRENT_SITE
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone();
-    cancel_download_list(app, jobs().downloading_with_ids(), site_label);
+    if let Some(current) = current {
+        labels.push(current);
+    }
+    for label in RETAINED_SITE_LABELS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .values()
+    {
+        if !labels.contains(label) {
+            labels.push(label.clone());
+        }
+    }
+    labels
+}
+
+pub(crate) fn cancel_downloads(app: &AppHandle) {
+    cancel_download_list(app, jobs().downloading_with_ids(), active_site_labels());
 }
 
 fn current_window_destroyed() -> Option<Arc<tokio::sync::Notify>> {
@@ -609,10 +847,7 @@ async fn wait_for_retiring_window(app: &AppHandle) -> Result<(), AppError> {
 pub async fn download_close(app: AppHandle) -> Result<(), AppError> {
     let _gate = OPEN_GATE.lock().await;
     let window = app.get_window(WINDOW_LABEL);
-    let site_label = CURRENT_SITE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone();
+    let site_labels = active_site_labels();
     let destroyed =
         current_window_destroyed().unwrap_or_else(|| Arc::new(tokio::sync::Notify::new()));
     if window.is_some() {
@@ -632,7 +867,7 @@ pub async fn download_close(app: AppHandle) -> Result<(), AppError> {
     })
     .await
     .map_err(|error| AppError::new("task", error.to_string()))?;
-    cancel_download_list(&app, unfinished, site_label);
+    cancel_download_list(&app, unfinished, site_labels);
     emit_jobs(&app);
     if let Some(window) = window {
         window
@@ -824,6 +1059,9 @@ fn open_request_locked(
     let site_label = format!("{SITE_LABEL}-{nav_id}");
     let (window_width, window_height) = window_size(&app);
     if let Some(window) = app.get_window(WINDOW_LABEL) {
+        let _site_lifecycle = SITE_LIFECYCLE_GATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let previous_nav_id = ACTIVE_NAV_ID.load(Ordering::Relaxed);
         let previous_site = CURRENT_SITE
             .lock()
@@ -851,10 +1089,7 @@ fn open_request_locked(
         .and_then(|site| site)?;
         *CONTEXT.lock().unwrap_or_else(|error| error.into_inner()) = Some(request.clone());
         if let Some(previous) = previous_site.filter(|label| label != &site_label) {
-            fail_site_downloads(&app, previous_nav_id, session_id);
-            if let Some(old_site) = app.get_webview(&previous) {
-                let _ = old_site.close();
-            }
+            switch_away_site(&app, previous_nav_id, &previous);
         }
         let _ = window.show();
         let _ = window.set_focus();
@@ -1056,7 +1291,7 @@ fn register_download_inner(
     if mark_caught {
         crate::commands::downloads::note_caught(path);
     }
-    let job_id = jobs().start(path, Some(owner));
+    let job_id = jobs().start(path, Some(owner), Some(url.to_string()));
     let key = path_key(path);
     DOWNLOAD_SESSIONS
         .lock()
@@ -1078,6 +1313,7 @@ fn register_download_inner(
         .push(SiteDownload {
             path: path.to_path_buf(),
             url: url.clone(),
+            job_id,
         });
     Some(job_id)
 }
@@ -1198,10 +1434,9 @@ fn create_site(
     .on_download(move |_webview, event| {
         match event {
             DownloadEvent::Requested { url, destination } => {
-                if SESSION_ID.load(Ordering::Relaxed) != session_id
-                    || ACTIVE_NAV_ID.load(Ordering::Relaxed) != nav_id
-                {
-                    return false;
+                match download_request_decision(session_id, nav_id) {
+                    DownloadRequestDecision::Rejected => return false,
+                    DownloadRequestDecision::Accept => {}
                 }
                 begin_download_registration(nav_id);
                 let name = download_name(&url, destination);
@@ -1260,12 +1495,14 @@ fn create_site(
                 );
             }
             DownloadEvent::Finished {
-                url: _url,
+                url,
                 path,
                 success: _success,
             } => {
                 if let Some(path) = path.as_deref() {
                     if let Some(job_id) = tauri_finish_job(path, session_id, nav_id) {
+                        // Tauri тоже сообщает исходный request URL, не final response URL.
+                        note_actual_url(path, url.as_str(), session_id, nav_id, Some(job_id));
                         if _success {
                             finished_ok(
                                 &download_app,
@@ -1286,23 +1523,42 @@ fn create_site(
                     }
                 } else {
                     #[cfg(windows)]
-                    if let Some(path) = site_download_path(nav_id, &_url, session_id)
-                        && let Some(job_id) = tauri_finish_job(&path, session_id, nav_id)
+                    if let Some(download) = site_download_path(nav_id, &url, session_id)
+                        && tauri_finish_job(&download.path, session_id, nav_id)
+                            == Some(download.job_id)
                     {
                         if _success {
                             finished_ok(
                                 &download_app,
-                                Some(&path),
+                                Some(&download.path),
                                 session_id,
                                 nav_id,
-                                Some(job_id),
+                                Some(download.job_id),
                             );
                         } else {
-                            finished_failed(&download_app, path, session_id, nav_id, Some(job_id));
+                            finished_failed(
+                                &download_app,
+                                download.path,
+                                session_id,
+                                nav_id,
+                                Some(download.job_id),
+                            );
                         }
                     }
                     #[cfg(not(windows))]
-                    finished_without_path(&download_app, &_url, _success, session_id, nav_id);
+                    if let Some(download) = site_download_path(nav_id, &url, session_id)
+                        && tauri_finish_job(&download.path, session_id, nav_id)
+                            == Some(download.job_id)
+                    {
+                        note_actual_url(
+                            &download.path,
+                            url.as_str(),
+                            session_id,
+                            nav_id,
+                            Some(download.job_id),
+                        );
+                        finished_without_path(&download_app, &url, _success, session_id, nav_id);
+                    }
                 }
             }
             _ => {}
@@ -1410,13 +1666,117 @@ pub(crate) fn disable_native_terminal(path: &Path, session_id: u64, nav_id: u64,
     }
 }
 
-fn forget_site_download(nav_id: u64, path: &Path) {
+fn site_has_downloads(nav_id: u64) -> bool {
+    SITE_DOWNLOADS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&nav_id)
+        .is_some_and(|downloads| !downloads.is_empty())
+}
+
+fn prepare_site_switch(nav_id: u64, label: String) -> SiteSwitchAction {
+    let action = if site_has_downloads(nav_id) {
+        SiteSwitchAction::Retain
+    } else {
+        SiteSwitchAction::Close
+    };
+    let mut retained = RETAINED_SITE_LABELS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    match action {
+        SiteSwitchAction::Retain => {
+            retained.insert(nav_id, label);
+        }
+        SiteSwitchAction::Close => {
+            retained.remove(&nav_id);
+        }
+    }
+    action
+}
+
+/// Вызывается под `SITE_LIFECYCLE_GATE`: новая страница уже активна, но terminal
+/// cleanup ещё не мог увидеть этот переход.
+fn switch_away_site(app: &AppHandle, nav_id: u64, label: &str) {
+    match prepare_site_switch(nav_id, label.to_string()) {
+        SiteSwitchAction::Retain => {
+            if let Some(site) = app.get_webview(label) {
+                let _ = site.hide();
+            }
+        }
+        SiteSwitchAction::Close => {
+            if let Some(site) = app.get_webview(label) {
+                let _ = site.close();
+            }
+        }
+    }
+}
+
+fn take_finished_retained_site(nav_id: u64) -> Option<String> {
+    if ACTIVE_NAV_ID.load(Ordering::Relaxed) == nav_id || site_has_downloads(nav_id) {
+        return None;
+    }
+    RETAINED_SITE_LABELS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(&nav_id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SiteRetireDisposition {
+    Retired,
+    Deferred,
+}
+
+/// Terminal callbacks приходят на main/COM thread. Пока создаётся или переключается
+/// страница, ждать lifecycle gate здесь нельзя: открытие ждёт ответ этого же потока.
+fn try_retire_retained_site<F>(nav_id: u64, retire: F) -> SiteRetireDisposition
+where
+    F: Fn(u64) + Send + Sync + 'static,
+{
+    let lifecycle = match SITE_LIFECYCLE_GATE.try_lock() {
+        Ok(lifecycle) => lifecycle,
+        Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            tauri::async_runtime::spawn_blocking(move || {
+                let _lifecycle = SITE_LIFECYCLE_GATE
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                retire(nav_id);
+            });
+            return SiteRetireDisposition::Deferred;
+        }
+    };
+    retire(nav_id);
+    drop(lifecycle);
+    SiteRetireDisposition::Retired
+}
+
+/// Вызывается под `SITE_LIFECYCLE_GATE`.
+fn retire_retained_site_locked(app: &AppHandle, nav_id: u64) {
+    let Some(label) = take_finished_retained_site(nav_id) else {
+        return;
+    };
+    if let Some(site) = app.get_webview(&label) {
+        let _ = site.close();
+    }
+}
+
+fn retire_retained_site(app: &AppHandle, nav_id: u64) {
+    let app = app.clone();
+    let _ = try_retire_retained_site(nav_id, move |nav_id| {
+        retire_retained_site_locked(&app, nav_id);
+    });
+}
+
+fn forget_site_download(nav_id: u64, path: &Path, expected_job_id: u64) {
     let key = path_key(path);
     let mut downloads = SITE_DOWNLOADS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let empty = if let Some(site_downloads) = downloads.get_mut(&nav_id) {
-        site_downloads.retain(|download| path_key(&download.path) != key);
+        site_downloads.retain(|download| {
+            path_key(&download.path) != key || download.job_id != expected_job_id
+        });
         site_downloads.is_empty()
     } else {
         false
@@ -1426,28 +1786,8 @@ fn forget_site_download(nav_id: u64, path: &Path) {
     }
 }
 
-fn take_site_downloads(nav_id: u64) -> Vec<PathBuf> {
-    let _registration = REGISTRATION_GATE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    SITE_DOWNLOADS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .remove(&nav_id)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|download| download.path)
-        .collect()
-}
-
-fn fail_site_downloads(app: &AppHandle, nav_id: u64, session_id: u64) {
-    for path in take_site_downloads(nav_id) {
-        finished_failed(app, path, session_id, nav_id, None);
-    }
-}
-
-fn site_download_path(nav_id: u64, url: &Url, session_id: u64) -> Option<PathBuf> {
-    let path = {
+fn site_download_path(nav_id: u64, url: &Url, session_id: u64) -> Option<SiteDownload> {
+    let download = {
         let downloads = SITE_DOWNLOADS
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -1455,9 +1795,58 @@ fn site_download_path(nav_id: u64, url: &Url, session_id: u64) -> Option<PathBuf
             .get(&nav_id)?
             .iter()
             .find(|download| download.url == *url)
-            .map(|download| download.path.clone())
-    }?;
-    download_belongs_to_operation(&path, session_id, nav_id).then_some(path)
+            .cloned()?
+    };
+    let belongs = download_belongs_to_operation(&download.path, session_id, nav_id)
+        && progress_belongs_to_operation(&download.path, session_id, nav_id, Some(download.job_id));
+    belongs.then_some(download)
+}
+
+fn collect_owned_site_downloads(
+    downloads: &[SiteDownload],
+    sessions: &HashMap<String, DownloadOwnership>,
+    session_id: u64,
+    nav_id: u64,
+) -> Vec<SiteDownload> {
+    downloads
+        .iter()
+        .filter(|download| {
+            sessions
+                .get(&path_key(&download.path))
+                .is_some_and(|owner| {
+                    owner.session_id == session_id
+                        && owner.nav_id == nav_id
+                        && owner.job_id == download.job_id
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Загрузки исчезнувшей страницы, которые всё ещё принадлежат именно этой сессии,
+/// навигации и попытке. Replacement под тем же путём сюда не попадает.
+pub(crate) fn owned_site_downloads(nav_id: u64, session_id: u64) -> Vec<SiteDownload> {
+    let downloads = SITE_DOWNLOADS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&nav_id)
+        .cloned()
+        .unwrap_or_default();
+    let sessions = DOWNLOAD_SESSIONS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    collect_owned_site_downloads(&downloads, &sessions, session_id, nav_id)
+}
+
+fn download_request_decision(session_id: u64, nav_id: u64) -> DownloadRequestDecision {
+    if SESSION_ID.load(Ordering::Relaxed) != session_id {
+        return DownloadRequestDecision::Rejected;
+    }
+    if ACTIVE_NAV_ID.load(Ordering::Relaxed) == nav_id {
+        return DownloadRequestDecision::Accept;
+    }
+    DownloadRequestDecision::Rejected
 }
 
 fn finish_owned_locked(
@@ -1467,15 +1856,14 @@ fn finish_owned_locked(
     expected_job_id: Option<u64>,
     outcome: Result<(), String>,
 ) -> Option<DownloadJob> {
+    let expected_job_id = expected_job_id?;
     let owner = DOWNLOAD_SESSIONS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(&path_key(path))
         .copied()?;
-    if owner.session_id != session_id
-        || owner.nav_id != nav_id
-        || expected_job_id.is_some_and(|expected| expected != owner.job_id)
-    {
+    if owner.session_id != session_id || owner.nav_id != nav_id || owner.job_id != expected_job_id {
+        forget_site_download(nav_id, path, expected_job_id);
         return None;
     }
     let job = jobs().finish(path, outcome);
@@ -1483,7 +1871,7 @@ fn finish_owned_locked(
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .remove(&path_key(path));
-    forget_site_download(nav_id, path);
+    forget_site_download(nav_id, path, expected_job_id);
     job
 }
 
@@ -1497,9 +1885,25 @@ fn finish_interrupted(
     let _registration = REGISTRATION_GATE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let path = site_download_path(nav_id, url, session_id)?;
-    let job = finish_owned_locked(&path, session_id, nav_id, None, outcome)?;
-    Some((path, job))
+    let download = SITE_DOWNLOADS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&nav_id)?
+        .iter()
+        .find(|download| download.url == *url)
+        .cloned()?;
+    if !download_belongs_to_operation(&download.path, session_id, nav_id) {
+        forget_site_download(nav_id, &download.path, download.job_id);
+        return None;
+    }
+    let job = finish_owned_locked(
+        &download.path,
+        session_id,
+        nav_id,
+        Some(download.job_id),
+        outcome,
+    )?;
+    Some((download.path, job))
 }
 
 pub(crate) fn finished_ok(
@@ -1517,6 +1921,7 @@ pub(crate) fn finished_ok(
         finish_owned_locked(path, session_id, nav_id, expected_job_id, Ok(()))
     };
     let Some(job) = job else {
+        retire_retained_site(app, nav_id);
         return; // не наша загрузка
     };
     emit_jobs(app);
@@ -1524,6 +1929,7 @@ pub(crate) fn finished_ok(
     if is_archive_name(Path::new(&job.path)) {
         let _ = app.emit_to(PANEL_LABEL, "download://ready", job);
     }
+    retire_retained_site(app, nav_id);
 }
 
 /// Тексты обрыва: своя причина, причина WebView2 или общая.
@@ -1560,9 +1966,11 @@ pub(crate) fn finished_failed(
         finish_owned_locked(&path, session_id, nav_id, expected_job_id, Err(placeholder))
     };
     let Some(job) = job else {
+        retire_retained_site(app, nav_id);
         return; // не наша загрузка или окно уже закрыли
     };
     publish_finished_failure(app, &path, job, session_id, nav_id);
+    retire_retained_site(app, nav_id);
 }
 
 #[cfg(not(windows))]
@@ -1573,6 +1981,7 @@ fn finished_without_path(app: &AppHandle, url: &Url, success: bool, session_id: 
         Err(failure_texts(None).2)
     };
     let Some((path, job)) = finish_interrupted(nav_id, url, session_id, outcome) else {
+        retire_retained_site(app, nav_id);
         return;
     };
     if success {
@@ -1584,6 +1993,21 @@ fn finished_without_path(app: &AppHandle, url: &Url, success: bool, session_id: 
     } else {
         publish_finished_failure(app, &path, job, session_id, nav_id);
     }
+    retire_retained_site(app, nav_id);
+}
+
+fn explain_delayed_failure(
+    path: &Path,
+    job: &DownloadJob,
+    session_id: u64,
+) -> Option<(DownloadJob, &'static str, &'static str)> {
+    if SESSION_ID.load(Ordering::Relaxed) != session_id {
+        return None;
+    }
+    let reason = crate::commands::download_progress::take_stop_reason(path, Some(job.id));
+    let (title, detail, error) = failure_texts(reason);
+    let job = jobs().explain(job.id, error)?;
+    Some((job, title, detail))
 }
 
 fn publish_finished_failure(
@@ -1605,19 +2029,12 @@ fn publish_finished_failure(
         let _session = SESSION_GATE
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if SESSION_ID.load(Ordering::Relaxed) != session_id
-            || ACTIVE_NAV_ID.load(Ordering::Relaxed) != nav_id
-        {
-            return;
-        }
-        let reason = crate::commands::download_progress::take_stop_reason(&path, Some(job.id));
-        let (title, detail, error) = failure_texts(reason);
-        let Some(job) = jobs().explain(job.id, error.clone()) else {
+        let Some((job, title, detail)) = explain_delayed_failure(&path, &job, session_id) else {
             return;
         };
         emit_jobs(&app);
         if delayed_failure_is_current(&job, session_id, nav_id) {
-            emit_state(&app, 2, title, detail, Some(error));
+            emit_state(&app, 2, title, detail, job.error.clone());
         }
     });
 }
@@ -1855,8 +2272,729 @@ fn unique_path(dir: &Path, name: &str, busy: &[PathBuf]) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::MutexGuard;
 
     static SESSION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct SiteLifecycle {
+        _lock: MutexGuard<'static, ()>,
+        previous_context: Option<DownloadRequest>,
+        previous_jobs: Vec<DownloadJob>,
+        previous_downloads: HashMap<String, DownloadOwnership>,
+        previous_site_downloads: HashMap<u64, Vec<SiteDownload>>,
+        previous_registrations: HashMap<u64, VecDeque<DownloadRegistration>>,
+        previous_retained: HashMap<u64, String>,
+        previous_batch: Vec<DownloadRequest>,
+        previous_site: Option<String>,
+        previous_window: Option<(u64, Arc<tokio::sync::Notify>)>,
+        previous_nav: u64,
+        session: Option<SessionGuard>,
+    }
+
+    impl SiteLifecycle {
+        fn new() -> Self {
+            let lock = SESSION_TEST_LOCK.lock().unwrap();
+            let previous_context = current_request();
+            let previous_jobs = jobs().snapshot();
+            let previous_downloads = DOWNLOAD_SESSIONS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let previous_site_downloads = SITE_DOWNLOADS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let previous_registrations = DOWNLOAD_REGISTRATIONS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let previous_retained = RETAINED_SITE_LABELS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let previous_batch = batch_snapshot();
+            let previous_site = CURRENT_SITE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let previous_window = WINDOW_DESTROYED
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let previous_nav = ACTIVE_NAV_ID.load(Ordering::Relaxed);
+            let session = enter_session(&request("lifecycle"), false);
+            *jobs() = Jobs::default();
+            DOWNLOAD_SESSIONS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clear();
+            SITE_DOWNLOADS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clear();
+            DOWNLOAD_REGISTRATIONS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clear();
+            RETAINED_SITE_LABELS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clear();
+            BATCH
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clear();
+            ACTIVE_NAV_ID.store(0, Ordering::Relaxed);
+            *CURRENT_SITE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = None;
+            Self {
+                _lock: lock,
+                previous_context,
+                previous_jobs,
+                previous_downloads,
+                previous_site_downloads,
+                previous_registrations,
+                previous_retained,
+                previous_batch,
+                previous_site,
+                previous_window,
+                previous_nav,
+                session: Some(session),
+            }
+        }
+
+        fn session_id(&self) -> u64 {
+            self.session.as_ref().unwrap().id
+        }
+
+        fn activate(&self, nav_id: u64, label: &str) {
+            ACTIVE_NAV_ID.store(nav_id, Ordering::Relaxed);
+            *CURRENT_SITE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(label.to_string());
+        }
+
+        fn register(&self, path: &Path, url: &Url, owner: DownloadRequest, nav_id: u64) -> u64 {
+            assert!(register_download_url_for_test(
+                path,
+                url,
+                owner,
+                self.session_id(),
+                nav_id,
+            ));
+            jobs().snapshot().last().unwrap().id
+        }
+
+        fn finish(
+            &self,
+            path: &Path,
+            nav_id: u64,
+            job_id: u64,
+            outcome: Result<(), String>,
+        ) -> Option<DownloadJob> {
+            let _registration = REGISTRATION_GATE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            finish_owned_locked(path, self.session_id(), nav_id, Some(job_id), outcome)
+        }
+
+        fn clear_session(&mut self) {
+            let session = self.session.take().unwrap();
+            let expected = session.id;
+            drop(session);
+            assert!(clear_session_for_test(expected));
+        }
+    }
+
+    impl Drop for SiteLifecycle {
+        fn drop(&mut self) {
+            if self.session.is_some() {
+                self.clear_session();
+            }
+            *CONTEXT.lock().unwrap_or_else(|error| error.into_inner()) =
+                std::mem::take(&mut self.previous_context);
+            *jobs() = Jobs {
+                items: std::mem::take(&mut self.previous_jobs),
+            };
+            *DOWNLOAD_SESSIONS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) =
+                std::mem::take(&mut self.previous_downloads);
+            *SITE_DOWNLOADS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) =
+                std::mem::take(&mut self.previous_site_downloads);
+            *DOWNLOAD_REGISTRATIONS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) =
+                std::mem::take(&mut self.previous_registrations);
+            *RETAINED_SITE_LABELS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) =
+                std::mem::take(&mut self.previous_retained);
+            *BATCH.lock().unwrap_or_else(|error| error.into_inner()) =
+                std::mem::take(&mut self.previous_batch);
+            *CURRENT_SITE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) =
+                std::mem::take(&mut self.previous_site);
+            *WINDOW_DESTROYED
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) =
+                std::mem::take(&mut self.previous_window);
+            ACTIVE_NAV_ID.store(self.previous_nav, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn switching_nav_retains_downloading_jobs() {
+        let fixture = SiteLifecycle::new();
+        let old_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from("retained.zip");
+        let url = Url::parse("https://example.com/retained.zip").unwrap();
+        fixture.activate(old_nav, "download-site-old");
+        let job_id = fixture.register(&path, &url, request("old"), old_nav);
+
+        assert_eq!(
+            prepare_site_switch(old_nav, "download-site-old".to_string()),
+            SiteSwitchAction::Retain
+        );
+        let job = jobs()
+            .snapshot()
+            .into_iter()
+            .find(|job| job.id == job_id)
+            .unwrap();
+        assert_eq!(job.state, DownloadJobState::Downloading);
+        assert_eq!(
+            SITE_DOWNLOADS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&old_nav)
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            RETAINED_SITE_LABELS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&old_nav),
+            Some(&"download-site-old".to_string())
+        );
+    }
+
+    #[test]
+    fn terminal_retire_is_deferred_while_site_lifecycle_is_busy() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let fixture = SiteLifecycle::new();
+        let old_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let new_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from("deferred-retire.zip");
+        let url = Url::parse("https://example.com/deferred-retire.zip").unwrap();
+        let label = "download-site-old";
+        fixture.activate(old_nav, label);
+        let job_id = fixture.register(&path, &url, request("old"), old_nav);
+        assert_eq!(
+            prepare_site_switch(old_nav, label.to_string()),
+            SiteSwitchAction::Retain
+        );
+        fixture.activate(new_nav, "download-site-new");
+        assert!(fixture.finish(&path, old_nav, job_id, Ok(())).is_some());
+
+        let lifecycle = SITE_LIFECYCLE_GATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (retired_tx, retired_rx) = mpsc::channel();
+        let disposition = try_retire_retained_site(old_nav, move |nav_id| {
+            let _ = retired_tx.send(take_finished_retained_site(nav_id));
+        });
+
+        assert_eq!(disposition, SiteRetireDisposition::Deferred);
+        assert!(matches!(
+            retired_rx.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(
+            RETAINED_SITE_LABELS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains_key(&old_nav)
+        );
+
+        drop(lifecycle);
+        assert_eq!(
+            retired_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(Some(label.to_string()))
+        );
+        assert!(
+            !RETAINED_SITE_LABELS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains_key(&old_nav)
+        );
+    }
+
+    #[test]
+    fn retained_site_is_released_only_after_the_last_terminal_event() {
+        let fixture = SiteLifecycle::new();
+        let old_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let new_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let first = PathBuf::from("first-retained.zip");
+        let second = PathBuf::from("second-retained.zip");
+        let first_url = Url::parse("https://example.com/first-retained.zip").unwrap();
+        let second_url = Url::parse("https://example.com/second-retained.zip").unwrap();
+        fixture.activate(old_nav, "download-site-old");
+        let first_id = fixture.register(&first, &first_url, request("first"), old_nav);
+        let second_id = fixture.register(&second, &second_url, request("second"), old_nav);
+        assert_eq!(
+            prepare_site_switch(old_nav, "download-site-old".to_string()),
+            SiteSwitchAction::Retain
+        );
+        fixture.activate(new_nav, "download-site-new");
+
+        assert!(fixture.finish(&first, old_nav, first_id, Ok(())).is_some());
+        assert_eq!(take_finished_retained_site(old_nav), None);
+        assert!(
+            fixture
+                .finish(&second, old_nav, second_id, Ok(()))
+                .is_some()
+        );
+
+        fixture.activate(old_nav, "download-site-old");
+        assert_eq!(
+            take_finished_retained_site(old_nav),
+            None,
+            "активную страницу закрывать нельзя"
+        );
+        assert!(
+            RETAINED_SITE_LABELS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains_key(&old_nav)
+        );
+
+        fixture.activate(new_nav, "download-site-new");
+        assert_eq!(
+            take_finished_retained_site(old_nav),
+            Some("download-site-old".to_string())
+        );
+        assert_eq!(take_finished_retained_site(old_nav), None);
+    }
+
+    #[test]
+    fn site_without_active_downloads_is_retired_immediately() {
+        let fixture = SiteLifecycle::new();
+        let old_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        fixture.activate(old_nav, "download-site-old");
+
+        assert_eq!(
+            prepare_site_switch(old_nav, "download-site-old".to_string()),
+            SiteSwitchAction::Close
+        );
+        assert!(
+            !RETAINED_SITE_LABELS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains_key(&old_nav)
+        );
+    }
+
+    #[test]
+    fn late_events_from_a_retained_nav_finish_the_owned_job() {
+        let fixture = SiteLifecycle::new();
+        let old_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let new_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from("late-retained.zip");
+        let url = Url::parse("https://example.com/late-retained.zip").unwrap();
+        fixture.activate(old_nav, "download-site-old");
+        let job_id = fixture.register(&path, &url, request("old"), old_nav);
+        assert_eq!(
+            prepare_site_switch(old_nav, "download-site-old".to_string()),
+            SiteSwitchAction::Retain
+        );
+        fixture.activate(new_nav, "download-site-new");
+
+        note_actual_url(
+            &path,
+            "https://cdn.example/late-retained.zip",
+            fixture.session_id(),
+            old_nav,
+            Some(job_id),
+        );
+        assert!(progress_belongs_to_operation(
+            &path,
+            fixture.session_id(),
+            old_nav,
+            Some(job_id),
+        ));
+        let finished = fixture.finish(&path, old_nav, job_id, Ok(())).unwrap();
+        assert_eq!(finished.state, DownloadJobState::Done);
+        assert_eq!(finished.request.unwrap().mod_name, "old");
+        assert_eq!(
+            finished.actual_url.as_deref(),
+            Some("https://cdn.example/late-retained.zip")
+        );
+        assert_eq!(
+            take_finished_retained_site(old_nav),
+            Some("download-site-old".to_string())
+        );
+    }
+
+    #[test]
+    fn delayed_failure_from_a_retained_nav_updates_its_job_only() {
+        let fixture = SiteLifecycle::new();
+        let old_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let new_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from("delayed-retained.zip");
+        let url = Url::parse("https://example.com/delayed-retained.zip").unwrap();
+        fixture.activate(old_nav, "download-site-old");
+        let job_id = fixture.register(&path, &url, request("old"), old_nav);
+        assert_eq!(
+            prepare_site_switch(old_nav, "download-site-old".to_string()),
+            SiteSwitchAction::Retain
+        );
+        fixture.activate(new_nav, "download-site-new");
+        let failed = fixture
+            .finish(&path, old_nav, job_id, Err("Сайт не отдал файл.".into()))
+            .unwrap();
+
+        assert!(!delayed_failure_is_current(
+            &failed,
+            fixture.session_id(),
+            old_nav
+        ));
+        let (explained, _, _) = explain_delayed_failure(&path, &failed, fixture.session_id())
+            .expect("итог фоновой загрузки тоже принадлежит её job");
+        assert_eq!(explained.id, job_id);
+        assert_eq!(explained.state, DownloadJobState::Failed);
+        assert!(!delayed_failure_is_current(
+            &failed,
+            fixture.session_id(),
+            old_nav
+        ));
+    }
+
+    #[test]
+    fn old_terminal_cannot_clean_up_a_replacement_at_the_same_path() {
+        let fixture = SiteLifecycle::new();
+        let old_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let new_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("same.zip");
+        let old_url = Url::parse("https://example.com/old.zip").unwrap();
+        let new_url = Url::parse("https://example.com/new.zip").unwrap();
+        fixture.activate(old_nav, "download-site-old");
+        let old_id = fixture.register(&path, &old_url, request("old"), old_nav);
+        assert_eq!(
+            prepare_site_switch(old_nav, "download-site-old".to_string()),
+            SiteSwitchAction::Retain
+        );
+        fixture.activate(new_nav, "download-site-new");
+        std::fs::write(&path, b"new download").unwrap();
+        let new_id = fixture.register(&path, &new_url, request("new"), new_nav);
+        assert_ne!(old_id, new_id);
+
+        assert!(
+            fixture
+                .finish(&path, old_nav, old_id, Err("late old failure".into()))
+                .is_none()
+        );
+        assert_eq!(
+            take_finished_retained_site(old_nav),
+            Some("download-site-old".to_string()),
+            "старая операция тоже должна выйти из retained map"
+        );
+        assert!(!progress_belongs_to_operation(
+            &path,
+            fixture.session_id(),
+            old_nav,
+            Some(old_id),
+        ));
+        assert!(progress_belongs_to_operation(
+            &path,
+            fixture.session_id(),
+            new_nav,
+            Some(new_id),
+        ));
+        let current = jobs().snapshot().remove(0);
+        assert_eq!(current.id, new_id);
+        assert_eq!(current.state, DownloadJobState::Downloading);
+        assert_eq!(current.request.unwrap().mod_name, "new");
+        assert!(matches!(
+            remove_inactive_download(&path, old_id, &jobs()),
+            InactiveRemoval::Replaced
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), b"new download");
+
+        assert!(
+            fixture
+                .finish(&path, new_nav, new_id, Err("new failure".into()))
+                .is_some()
+        );
+        cleanup_failed_download(&path, Some(old_id));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"new download",
+            "старый cleaner не должен удалить даже упавшую replacement"
+        );
+    }
+
+    #[test]
+    fn terminal_without_job_id_does_not_finish_or_forget_the_download() {
+        let fixture = SiteLifecycle::new();
+        let nav_id = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from("strict-owner.zip");
+        let url = Url::parse("https://example.com/strict-owner.zip").unwrap();
+        fixture.activate(nav_id, "download-site-strict");
+        let job_id = fixture.register(&path, &url, request("strict"), nav_id);
+
+        let unfinished = {
+            let _registration = REGISTRATION_GATE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            finish_owned_locked(
+                &path,
+                fixture.session_id(),
+                nav_id,
+                None,
+                Err("unknown terminal".into()),
+            )
+        };
+
+        assert!(unfinished.is_none());
+        assert_eq!(jobs().downloading(), vec![path.clone()]);
+        assert!(download_belongs_to_operation(
+            &path,
+            fixture.session_id(),
+            nav_id
+        ));
+        let stored = SITE_DOWNLOADS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let downloads = stored.get(&nav_id).expect("SiteDownload сохранён");
+        assert_eq!(downloads.len(), 1);
+        assert_eq!(downloads[0].path, path);
+        assert_eq!(downloads[0].job_id, job_id);
+        drop(stored);
+
+        assert!(
+            fixture
+                .finish(&path, nav_id, job_id, Err("owned terminal".into()))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn owned_site_failure_collection_requires_exact_session_nav_and_job() {
+        let download = |name: &str, job_id| SiteDownload {
+            path: PathBuf::from(name),
+            url: Url::parse(&format!("https://example.com/{name}")).unwrap(),
+            job_id,
+        };
+        let downloads = vec![
+            download("owned.zip", 41),
+            download("old-session.zip", 42),
+            download("other-nav.zip", 43),
+            download("replacement.zip", 44),
+            download("unregistered.zip", 45),
+        ];
+        let mut sessions = HashMap::new();
+        for (name, session_id, nav_id, job_id) in [
+            ("owned.zip", 9, 3, 41),
+            ("old-session.zip", 8, 3, 42),
+            ("other-nav.zip", 9, 2, 43),
+            ("replacement.zip", 9, 3, 46),
+        ] {
+            sessions.insert(
+                path_key(Path::new(name)),
+                DownloadOwnership {
+                    session_id,
+                    nav_id,
+                    job_id,
+                    terminal_handler: true,
+                },
+            );
+        }
+
+        let owned = collect_owned_site_downloads(&downloads, &sessions, 9, 3);
+
+        assert_eq!(owned.len(), 1);
+        assert_eq!(owned[0].path, PathBuf::from("owned.zip"));
+        assert_eq!(owned[0].job_id, 41);
+    }
+
+    #[test]
+    fn collected_site_failures_are_idempotent_and_skip_a_path_replacement() {
+        let fixture = SiteLifecycle::new();
+        let old_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let new_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let replaced = PathBuf::from("gone-site-replaced.zip");
+        let owned = PathBuf::from("gone-site-owned.zip");
+        let old_url = Url::parse("https://example.com/gone-site-old.zip").unwrap();
+        let owned_url = Url::parse("https://example.com/gone-site-owned.zip").unwrap();
+        let replacement_url = Url::parse("https://example.com/gone-site-new.zip").unwrap();
+        fixture.activate(old_nav, "download-site-old");
+        fixture.register(&replaced, &old_url, request("old"), old_nav);
+        let owned_job_id = fixture.register(&owned, &owned_url, request("owned"), old_nav);
+        assert_eq!(
+            prepare_site_switch(old_nav, "download-site-old".to_string()),
+            SiteSwitchAction::Retain
+        );
+        fixture.activate(new_nav, "download-site-new");
+        let replacement_job_id =
+            fixture.register(&replaced, &replacement_url, request("replacement"), new_nav);
+
+        let failures = owned_site_downloads(old_nav, fixture.session_id());
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].path, owned);
+        assert_eq!(failures[0].job_id, owned_job_id);
+        for failure in &failures {
+            assert!(
+                fixture
+                    .finish(
+                        &failure.path,
+                        old_nav,
+                        failure.job_id,
+                        Err("Страница загрузки исчезла.".into())
+                    )
+                    .is_some()
+            );
+            assert!(
+                fixture
+                    .finish(
+                        &failure.path,
+                        old_nav,
+                        failure.job_id,
+                        Err("Повторный terminal.".into())
+                    )
+                    .is_none()
+            );
+        }
+
+        assert_eq!(jobs().downloading(), vec![replaced.clone()]);
+        assert!(progress_belongs_to_operation(
+            &replaced,
+            fixture.session_id(),
+            new_nav,
+            Some(replacement_job_id),
+        ));
+        assert!(owned_site_downloads(old_nav, fixture.session_id()).is_empty());
+    }
+
+    #[test]
+    fn session_close_clears_retained_sites_and_active_jobs() {
+        let mut fixture = SiteLifecycle::new();
+        let old_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let new_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let old_path = PathBuf::from("session-old.zip");
+        let new_path = PathBuf::from("session-new.zip");
+        let old_url = Url::parse("https://example.com/session-old.zip").unwrap();
+        let new_url = Url::parse("https://example.com/session-new.zip").unwrap();
+        fixture.activate(old_nav, "download-site-old");
+        fixture.register(&old_path, &old_url, request("old"), old_nav);
+        assert_eq!(
+            prepare_site_switch(old_nav, "download-site-old".to_string()),
+            SiteSwitchAction::Retain
+        );
+        fixture.activate(new_nav, "download-site-new");
+        fixture.register(&new_path, &new_url, request("new"), new_nav);
+
+        let labels = active_site_labels();
+        assert!(labels.contains(&"download-site-old".to_string()));
+        assert!(labels.contains(&"download-site-new".to_string()));
+        assert_eq!(jobs().downloading().len(), 2);
+
+        fixture.clear_session();
+
+        assert!(jobs().snapshot().is_empty());
+        assert!(
+            DOWNLOAD_SESSIONS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_empty()
+        );
+        assert!(
+            SITE_DOWNLOADS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_empty()
+        );
+        assert!(
+            RETAINED_SITE_LABELS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_empty()
+        );
+        assert!(
+            DOWNLOAD_REGISTRATIONS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_empty()
+        );
+        assert_eq!(ACTIVE_NAV_ID.load(Ordering::Relaxed), 0);
+        assert!(
+            CURRENT_SITE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stale_request_is_rejected_but_registered_operation_keeps_events() {
+        let fixture = SiteLifecycle::new();
+        let old_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let new_nav = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from("registered.zip");
+        let registered_url = Url::parse("https://example.com/registered.zip").unwrap();
+        fixture.activate(old_nav, "download-site-old");
+        let job_id = fixture.register(&path, &registered_url, request("old"), old_nav);
+        begin_download_registration(old_nav);
+        accept_download_registration(old_nav, &path, job_id);
+        assert_eq!(
+            prepare_site_switch(old_nav, "download-site-old".to_string()),
+            SiteSwitchAction::Retain
+        );
+        fixture.activate(new_nav, "download-site-new");
+
+        assert_eq!(
+            download_request_decision(fixture.session_id(), old_nav),
+            DownloadRequestDecision::Rejected
+        );
+        assert_eq!(
+            download_request_decision(fixture.session_id(), old_nav),
+            DownloadRequestDecision::Rejected
+        );
+        assert_eq!(
+            download_request_decision(fixture.session_id(), new_nav),
+            DownloadRequestDecision::Accept
+        );
+        assert_eq!(
+            download_request_decision(fixture.session_id() + 1, old_nav),
+            DownloadRequestDecision::Rejected
+        );
+        assert!(progress_belongs_to_operation(
+            &path,
+            fixture.session_id(),
+            old_nav,
+            Some(job_id),
+        ));
+        assert_eq!(jobs().downloading(), vec![path.clone()]);
+        assert!(matches!(
+            take_download_registration(old_nav),
+            Some(DownloadRegistration::Accepted(registered_path, registered_job))
+                if registered_path == path && registered_job == job_id
+        ));
+        assert_eq!(
+            fixture
+                .finish(&path, old_nav, job_id, Ok(()))
+                .unwrap()
+                .state,
+            DownloadJobState::Done
+        );
+    }
 
     #[test]
     fn window_opens_one_request_at_a_time() {
@@ -1942,12 +3080,20 @@ mod tests {
     }
 
     #[test]
-    fn site_switch_finishes_previous_downloads_before_close() {
+    fn site_switch_retains_downloads_instead_of_failing_them() {
         let source = include_str!("download_window.rs");
         let open = source.split("fn open_request_locked").nth(1).unwrap();
-        let fail = open.find("fail_site_downloads").unwrap();
-        let close = open.find("old_site.close()").unwrap();
-        assert!(fail < close);
+        assert!(
+            !open.contains("fail_site_downloads"),
+            "переключение страницы не должно обрывать загрузки прошлой"
+        );
+        let gate = open.find("SITE_LIFECYCLE_GATE").unwrap();
+        let create = open.find("create_site(").unwrap();
+        let switch = open.find("switch_away_site(").unwrap();
+        assert!(
+            gate < create && create < switch,
+            "terminal cleanup не должен вклиниться между активацией и retain/close"
+        );
     }
 
     #[test]
@@ -2211,7 +3357,7 @@ mod tests {
         ACTIVE_NAV_ID.store(old_nav, Ordering::Relaxed);
         let path = PathBuf::from("same.zip");
         let mut active = Jobs::default();
-        active.start(&path, Some(request("same")));
+        active.start(&path, Some(request("same")), None);
         let failed = active
             .finish(&path, Err("Сайт оборвал загрузку.".to_string()))
             .unwrap();
@@ -2240,14 +3386,452 @@ mod tests {
     }
 
     fn request(page: &str) -> DownloadRequest {
-        DownloadRequest {
-            mod_name: page.to_string(),
-            installed_version: None,
-            latest_version: None,
-            page_url: format!("https://stmods.org/beamng_drive/mods/{page}/"),
-            preview_url: None,
-            role: None,
-            mod_id: None,
+        request_with_origin(page, None)
+    }
+
+    fn request_with_origin(page: &str, origin: Option<serde_json::Value>) -> DownloadRequest {
+        let mut value = serde_json::json!({
+            "modName": page,
+            "installedVersion": null,
+            "latestVersion": null,
+            "pageUrl": format!("https://stmods.org/beamng_drive/mods/{page}/"),
+            "previewUrl": null,
+            "role": null,
+        });
+        if let Some(origin) = origin {
+            value["origin"] = origin;
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn origin(
+        page_url: &str,
+        offer_url: Option<&str>,
+        offer_host: Option<&str>,
+        file_id: Option<&str>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "source": "modhub",
+            "sourceId": "bmw-m8-cs",
+            "cardId": "modhub:bmw-m8-cs",
+            "pageUrl": page_url,
+            "offerUrl": offer_url,
+            "offerHost": offer_host,
+            "fileId": file_id,
+            "expectedFileName": null,
+            "expectedSizeBytes": 1234,
+        })
+    }
+
+    fn identify_origin(
+        page_url: &str,
+        offer_url: Option<&str>,
+        offer_host: Option<&str>,
+        file_id: Option<&str>,
+    ) -> DownloadOrigin {
+        serde_json::from_value(origin(page_url, offer_url, offer_host, file_id)).unwrap()
+    }
+
+    #[test]
+    fn identify_matches_exact_offer_host_and_file_id() {
+        let page = "https://www.modhub.us/beamng-drive-mods/bmw-m8-cs-039";
+        let exact = identify_origin(page, Some("https://mods.to/car.zip"), Some("mods.to"), None);
+        assert_eq!(
+            identify(Some(&exact), Some("https://mods.to/car.zip")),
+            DownloadIdentity::Matched
+        );
+
+        let mirror = identify_origin(
+            page,
+            Some("https://www.modhub.us/mod/download"),
+            Some("mods.to"),
+            Some("425874"),
+        );
+        assert_eq!(
+            identify(Some(&mirror), Some("https://mods.to/download/425874")),
+            DownloadIdentity::Matched,
+            "POST-форма ModHub ведёт на зеркало mods.to"
+        );
+        assert_eq!(
+            identify(Some(&mirror), Some("https://cdn.example/425874/car.zip")),
+            DownloadIdentity::Matched,
+            "точный file_id узнаёт файл даже на другом CDN"
+        );
+    }
+
+    #[test]
+    fn identify_keeps_source_relay_unverified_before_exact_match() {
+        for (page, relay) in [
+            (
+                "https://www.modhub.us/beamng-drive-mods/bmw-m8-cs-039",
+                "https://www.modhub.us/mod/download",
+            ),
+            (
+                "https://www.modland.net/beamng-drive-mods/bmw-m8-cs-039",
+                "https://www.modland.net/download/425874",
+            ),
+            (
+                "https://stmods.org/beamng_drive/mods/bmw-m8-cs/",
+                "https://stmods.org/download_file.php?file=425874",
+            ),
+        ] {
+            let expected = identify_origin(page, Some(relay), Some("mods.to"), Some("425874"));
+
+            assert_eq!(
+                identify(Some(&expected), Some(relay)),
+                DownloadIdentity::Unverified,
+                "{relay}: форма источника — релей, а не доказанный файловый хост"
+            );
+            assert_eq!(
+                identify(Some(&expected), Some("https://mods.to/download/425874")),
+                DownloadIdentity::Matched,
+                "{relay}: запрос пошёл на ожидаемый файловый хост"
+            );
+        }
+    }
+
+    #[test]
+    fn identify_keeps_known_file_hosts_unverified() {
+        let page = "https://www.modhub.us/beamng-drive-mods/bmw-m8-cs-039";
+        let expected = identify_origin(
+            page,
+            Some("https://modsfire.com/abc123"),
+            Some("modsfire.com"),
+            Some("abc123"),
+        );
+
+        assert_eq!(
+            identify(Some(&expected), Some("https://modsfire.com/abc123")),
+            DownloadIdentity::Unverified,
+            "известный файлообменник остаётся промежуточным шагом"
+        );
+    }
+
+    #[test]
+    fn identify_leaves_urls_without_an_extractable_host_unverified() {
+        let page = "https://www.modhub.us/beamng-drive-mods/bmw-m8-cs-039";
+        let expected =
+            identify_origin(page, Some("https://mods.to/car.zip"), Some("mods.to"), None);
+
+        for actual in ["data:application/zip;base64,UEsDBA==", "blob:null/123"] {
+            assert_eq!(
+                identify(Some(&expected), Some(actual)),
+                DownloadIdentity::Unverified,
+                "{actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn identify_leaves_missing_and_intermediate_steps_unverified() {
+        let page = "https://www.modhub.us/beamng-drive-mods/bmw-m8-cs-039";
+        let expected =
+            identify_origin(page, Some("https://mods.to/car.zip"), Some("mods.to"), None);
+        assert_eq!(
+            identify(None, Some("https://mods.to/car.zip")),
+            DownloadIdentity::Unverified
+        );
+        assert_eq!(
+            identify(Some(&expected), None),
+            DownloadIdentity::Unverified
+        );
+        assert_eq!(
+            identify(Some(&expected), Some("https://www.modhub.us/mod/download")),
+            DownloadIdentity::Unverified,
+            "страница-источник — только промежуточный шаг"
+        );
+        assert_eq!(
+            identify(Some(&expected), Some("https://modsfire.com/abc123")),
+            DownloadIdentity::Unverified,
+            "известный файлообменник — тоже промежуточный шаг"
+        );
+        let no_offer = identify_origin(page, None, None, None);
+        assert_eq!(
+            identify(Some(&no_offer), Some("https://example.com/car.zip")),
+            DownloadIdentity::Unverified
+        );
+        let empty_offer = identify_origin(page, Some(""), Some(""), Some(""));
+        assert_eq!(
+            identify(Some(&empty_offer), Some("https://example.com/car.zip")),
+            DownloadIdentity::Unverified,
+            "пустые offer-поля равнозначны отсутствию"
+        );
+    }
+
+    #[test]
+    fn identify_reports_a_different_request_host_as_mismatch() {
+        let page = "https://www.modhub.us/beamng-drive-mods/bmw-m8-cs-039";
+        let expected =
+            identify_origin(page, Some("https://mods.to/car.zip"), Some("mods.to"), None);
+        assert_eq!(
+            identify(Some(&expected), Some("https://evil.example/car.zip")),
+            DownloadIdentity::Mismatch
+        );
+    }
+
+    #[test]
+    fn stale_request_url_cannot_overwrite_a_new_attempt_with_the_same_path() {
+        let _test_lock = SESSION_TEST_LOCK.lock().unwrap();
+        let previous_jobs = jobs().snapshot();
+        let previous_downloads = DOWNLOAD_SESSIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let previous_site_downloads = SITE_DOWNLOADS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let previous_nav = ACTIVE_NAV_ID.load(Ordering::Relaxed);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("same.zip");
+        let session_id = SESSION_ID.load(Ordering::Relaxed);
+        let nav_id = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let page = "https://www.modhub.us/beamng-drive-mods/bmw-m8-cs-039";
+        let owner = || {
+            request_with_origin(
+                "bmw-m8-cs",
+                Some(origin(
+                    page,
+                    Some("https://mods.to/car.zip"),
+                    Some("mods.to"),
+                    None,
+                )),
+            )
+        };
+        ACTIVE_NAV_ID.store(nav_id, Ordering::Relaxed);
+        *jobs() = Jobs::default();
+
+        assert!(register_download_url_for_test(
+            &path,
+            &Url::parse("https://www.modhub.us/mod/download").unwrap(),
+            owner(),
+            session_id,
+            nav_id,
+        ));
+        let old_job_id = jobs().snapshot()[0].id;
+        assert!(register_download_url_for_test(
+            &path,
+            &Url::parse("https://mods.to/car.zip").unwrap(),
+            owner(),
+            session_id,
+            nav_id,
+        ));
+        let new_job_id = jobs().snapshot()[0].id;
+        assert_ne!(old_job_id, new_job_id);
+
+        note_actual_url(
+            &path,
+            "https://evil.example/late.zip",
+            session_id,
+            nav_id,
+            Some(old_job_id),
+        );
+        note_actual_url(
+            &path,
+            "https://evil.example/unknown.zip",
+            session_id,
+            nav_id,
+            None,
+        );
+
+        let current = jobs().snapshot().remove(0);
+        *jobs() = Jobs {
+            items: previous_jobs,
+        };
+        *DOWNLOAD_SESSIONS.lock().unwrap() = previous_downloads;
+        *SITE_DOWNLOADS.lock().unwrap() = previous_site_downloads;
+        ACTIVE_NAV_ID.store(previous_nav, Ordering::Relaxed);
+        drop(_test_lock);
+
+        assert_eq!(current.id, new_job_id);
+        assert_eq!(
+            current.actual_url.as_deref(),
+            Some("https://mods.to/car.zip"),
+            "поздний URL старой попытки не меняет новую"
+        );
+        assert_eq!(current.identity, DownloadIdentity::Matched);
+    }
+
+    #[test]
+    fn tauri_completion_gets_the_job_before_recording_its_request_url() {
+        let source = include_str!("download_window.rs");
+        let callback = source.split("DownloadEvent::Finished").nth(1).unwrap();
+        let callback = &callback[..callback.find("_ => {}").unwrap()];
+        let finish = callback.find("tauri_finish_job").unwrap();
+        let note = callback.find("note_actual_url").unwrap();
+        assert!(finish < note, "сначала владелец попытки, потом её URL");
+    }
+
+    #[test]
+    fn download_origin_round_trips_with_camel_case_fields() {
+        let expected = serde_json::json!({
+            "source": "modhub",
+            "sourceId": "bmw-m8-cs",
+            "cardId": "modhub:bmw-m8-cs",
+            "pageUrl": "https://www.modhub.us/beamng-drive-mods/bmw-m8-cs-039",
+            "offerUrl": "https://www.modhub.us/mod/download",
+            "offerHost": "mods.to",
+            "fileId": "425874",
+            "expectedFileName": "BMW_M8.zip",
+            "expectedSizeBytes": 1234,
+        });
+        let request = request_with_origin("bmw-m8-cs", Some(expected.clone()));
+        let encoded = serde_json::to_string(&request).unwrap();
+        let decoded: DownloadRequest = serde_json::from_str(&encoded).unwrap();
+
+        assert_eq!(serde_json::to_value(decoded).unwrap()["origin"], expected);
+    }
+
+    #[test]
+    fn download_origin_and_its_offer_fields_default_to_none() {
+        let plain = serde_json::to_value(request_with_origin("plain", None)).unwrap();
+        assert_eq!(plain.get("origin"), Some(&serde_json::Value::Null));
+        let declaration = <DownloadRequest as ts_rs::TS>::decl(&ts_rs::Config::new());
+        assert!(
+            declaration.contains("origin: DownloadOrigin | null"),
+            "{declaration}"
+        );
+
+        let request = request_with_origin(
+            "bmw-m8-cs",
+            Some(serde_json::json!({
+                "source": "modhub",
+                "sourceId": "bmw-m8-cs",
+                "cardId": "modhub:bmw-m8-cs",
+                "pageUrl": "https://www.modhub.us/beamng-drive-mods/bmw-m8-cs-039",
+            })),
+        );
+        let encoded = serde_json::to_value(request).unwrap();
+        assert_eq!(encoded["origin"]["offerUrl"], serde_json::Value::Null);
+        assert_eq!(encoded["origin"]["offerHost"], serde_json::Value::Null);
+        assert_eq!(encoded["origin"]["fileId"], serde_json::Value::Null);
+        assert_eq!(
+            encoded["origin"]["expectedFileName"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            encoded["origin"]["expectedSizeBytes"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn download_jobs_keep_actual_url_and_identity() {
+        let _test_lock = SESSION_TEST_LOCK.lock().unwrap();
+        let previous_jobs = jobs().snapshot();
+        let previous_downloads = DOWNLOAD_SESSIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let previous_site_downloads = SITE_DOWNLOADS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let previous_nav = ACTIVE_NAV_ID.load(Ordering::Relaxed);
+        let temp = tempfile::tempdir().unwrap();
+        let session_id = SESSION_ID.load(Ordering::Relaxed);
+        let nav_id = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        ACTIVE_NAV_ID.store(nav_id, Ordering::Relaxed);
+        *jobs() = Jobs::default();
+
+        let modhub_page = "https://www.modhub.us/beamng-drive-mods/bmw-m8-cs-039";
+        let cases = [
+            (
+                "exact-offer.zip",
+                "https://mods.to/files/car.zip",
+                Some(origin(
+                    modhub_page,
+                    Some("https://mods.to/files/car.zip"),
+                    Some("mods.to"),
+                    None,
+                )),
+                "matched",
+            ),
+            (
+                "no-origin.zip",
+                "https://example.com/car.zip",
+                None,
+                "unverified",
+            ),
+            (
+                "no-offer.zip",
+                "https://example.com/other.zip",
+                Some(origin(modhub_page, None, None, None)),
+                "unverified",
+            ),
+            (
+                "mismatch.zip",
+                "https://evil.example/car.zip",
+                Some(origin(
+                    modhub_page,
+                    Some("https://mods.to/car.zip"),
+                    Some("mods.to"),
+                    None,
+                )),
+                "mismatch",
+            ),
+            (
+                "modhub-mirror.zip",
+                "https://mods.to/download/425874",
+                Some(origin(
+                    modhub_page,
+                    Some("https://www.modhub.us/mod/download"),
+                    Some("mods.to"),
+                    Some("425874"),
+                )),
+                "matched",
+            ),
+            (
+                "source-step.zip",
+                "https://www.modhub.us/mod/download",
+                Some(origin(
+                    modhub_page,
+                    Some("https://mods.to/car.zip"),
+                    Some("mods.to"),
+                    Some("425874"),
+                )),
+                "unverified",
+            ),
+            (
+                "known-host-step.zip",
+                "https://modsfire.com/abc123",
+                Some(origin(modhub_page, None, Some("mods.to"), Some("425874"))),
+                "unverified",
+            ),
+            (
+                "file-id.zip",
+                "https://cdn.example/425874/car.zip",
+                Some(origin(modhub_page, None, Some("mods.to"), Some("425874"))),
+                "matched",
+            ),
+        ];
+        for (name, actual_url, request_origin, _) in &cases {
+            let path = temp.path().join(name);
+            let url = Url::parse(actual_url).unwrap();
+            assert!(register_download_url_for_test(
+                &path,
+                &url,
+                request_with_origin(name, request_origin.clone()),
+                session_id,
+                nav_id,
+            ));
+        }
+        let snapshot = jobs().snapshot();
+        *jobs() = Jobs {
+            items: previous_jobs,
+        };
+        *DOWNLOAD_SESSIONS.lock().unwrap() = previous_downloads;
+        *SITE_DOWNLOADS.lock().unwrap() = previous_site_downloads;
+        ACTIVE_NAV_ID.store(previous_nav, Ordering::Relaxed);
+
+        for (name, actual_url, _, expected_identity) in cases {
+            let job = snapshot
+                .iter()
+                .find(|job| job.file_name == name)
+                .expect("загрузка зарегистрирована");
+            let encoded = serde_json::to_value(job).unwrap();
+            assert_eq!(encoded["actualUrl"], actual_url, "{name}");
+            assert_eq!(encoded["identity"], expected_identity, "{name}");
         }
     }
 
@@ -2255,9 +3839,51 @@ mod tests {
     fn jobs_keep_the_original_path() {
         let mut jobs = Jobs::default();
         let path = PathBuf::from(r"C:\Temp\İ.zip");
-        jobs.start(&path, None);
+        jobs.start(&path, None, None);
         assert_eq!(jobs.items[0].path, path.display().to_string());
         assert!(jobs.finish(&path, Ok(())).is_some());
+    }
+
+    #[test]
+    fn completion_updates_actual_url_and_mismatch_does_not_block_the_file() {
+        let path = PathBuf::from("BMW_M8.zip");
+        let request = request_with_origin(
+            "bmw-m8-cs",
+            Some(origin(
+                "https://www.modhub.us/beamng-drive-mods/bmw-m8-cs-039",
+                Some("https://mods.to/car.zip"),
+                Some("mods.to"),
+                None,
+            )),
+        );
+        let mut jobs = Jobs::default();
+        let id = jobs.start(
+            &path,
+            Some(request),
+            Some("https://www.modhub.us/mod/download".to_string()),
+        );
+        assert_eq!(jobs.items[0].identity, DownloadIdentity::Unverified);
+
+        jobs.observe_url(&path, "https://evil.example/car.zip", Some(id + 1));
+        assert_eq!(
+            jobs.items[0].actual_url.as_deref(),
+            Some("https://www.modhub.us/mod/download"),
+            "чужой id не меняет эту попытку"
+        );
+        jobs.observe_url(&path, "https://evil.example/car.zip", Some(id));
+        assert_eq!(jobs.items[0].identity, DownloadIdentity::Mismatch);
+
+        let done = jobs
+            .finish(&path, Ok(()))
+            .expect("mismatch не блокирует файл");
+        assert_eq!(done.state, DownloadJobState::Done);
+        assert_eq!(
+            done.actual_url.as_deref(),
+            Some("https://evil.example/car.zip")
+        );
+        assert_eq!(done.identity, DownloadIdentity::Mismatch);
+        assert_eq!(jobs.ready().len(), 1);
+        assert_eq!(jobs.ready()[0].id, id);
     }
 
     #[test]
@@ -2296,7 +3922,10 @@ mod tests {
             let _registration = REGISTRATION_GATE
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            assert!(finish_owned_locked(&path, session_id, 1, None, Err("old".into())).is_some());
+            assert!(
+                finish_owned_locked(&path, session_id, 1, Some(old_job_id), Err("old".into()))
+                    .is_some()
+            );
         }
 
         ACTIVE_NAV_ID.store(2, Ordering::Relaxed);
@@ -2306,11 +3935,15 @@ mod tests {
             session_id,
             2
         ));
+        let new_job_id = jobs().snapshot()[0].id;
         {
             let _registration = REGISTRATION_GATE
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            assert!(finish_owned_locked(&path, session_id, 1, None, Err("late".into())).is_none());
+            assert!(
+                finish_owned_locked(&path, session_id, 1, Some(old_job_id), Err("late".into()))
+                    .is_none()
+            );
         }
         assert_eq!(jobs().downloading(), vec![path.clone()]);
         {
@@ -2327,7 +3960,7 @@ mod tests {
             let _registration = REGISTRATION_GATE
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            assert!(finish_owned_locked(&path, session_id, 2, None, Ok(())).is_some());
+            assert!(finish_owned_locked(&path, session_id, 2, Some(new_job_id), Ok(())).is_some());
         }
 
         drop(session);
@@ -2341,6 +3974,25 @@ mod tests {
         *DOWNLOAD_SESSIONS.lock().unwrap() = previous_downloads;
         *SITE_DOWNLOADS.lock().unwrap() = previous_site_downloads;
         *WINDOW_DESTROYED.lock().unwrap() = previous_window;
+    }
+
+    #[test]
+    fn site_download_lookup_rejects_a_replaced_job_at_the_same_path() {
+        let fixture = SiteLifecycle::new();
+        let nav_id = NEXT_NAV_ID.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from("same-site-path.zip");
+        let old_url = Url::parse("https://example.com/site-old.zip").unwrap();
+        let current_url = Url::parse("https://example.com/site-current.zip").unwrap();
+        fixture.activate(nav_id, "download-site-current");
+        let old_job_id = fixture.register(&path, &old_url, request("old"), nav_id);
+        let current_job_id = fixture.register(&path, &current_url, request("current"), nav_id);
+        assert_ne!(old_job_id, current_job_id);
+
+        assert!(site_download_path(nav_id, &old_url, fixture.session_id()).is_none());
+        let current = site_download_path(nav_id, &current_url, fixture.session_id())
+            .expect("текущая операция найдена по URL");
+        assert_eq!(current.path, path);
+        assert_eq!(current.job_id, current_job_id);
     }
 
     #[test]
@@ -2359,10 +4011,16 @@ mod tests {
                 vec![SiteDownload {
                     path: path.clone(),
                     url: Url::parse("https://example.com/mod.zip").unwrap(),
+                    job_id: 9,
                 }],
             );
 
-        assert_eq!(take_site_downloads(77), vec![path]);
+        let stored = SITE_DOWNLOADS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert_eq!(stored.get(&77).unwrap()[0].path, path);
+        assert_eq!(stored.get(&77).unwrap()[0].job_id, 9);
+        drop(stored);
         *SITE_DOWNLOADS.lock().unwrap() = previous;
     }
 
@@ -2373,8 +4031,8 @@ mod tests {
         let mut jobs = Jobs::default();
         let first = PathBuf::from("first.zip");
         let second = PathBuf::from("second.zip");
-        jobs.start(&first, Some(request("a")));
-        jobs.start(&second, Some(request("b")));
+        jobs.start(&first, Some(request("a")), None);
+        jobs.start(&second, Some(request("b")), None);
         assert_eq!(jobs.downloading(), vec![first.clone(), second.clone()]);
 
         let done = jobs.finish(&second, Ok(())).expect("наша загрузка");
@@ -2396,8 +4054,8 @@ mod tests {
     fn job_ids_do_not_reset_between_window_sessions() {
         let mut first = Jobs::default();
         let mut second = Jobs::default();
-        first.start(Path::new("mod.zip"), None);
-        second.start(Path::new("mod.zip"), None);
+        first.start(Path::new("mod.zip"), None, None);
+        second.start(Path::new("mod.zip"), None, None);
         assert_ne!(first.items[0].id, second.items[0].id);
     }
 
@@ -2440,7 +4098,7 @@ mod tests {
             open_barrier.wait();
             let replacement = request("new");
             let session = enter_session(&replacement, false);
-            jobs().start(Path::new("replacement.zip"), Some(replacement));
+            jobs().start(Path::new("replacement.zip"), Some(replacement), None);
             open_done_tx.send(session.id).unwrap();
         });
         barrier.wait();
@@ -2748,6 +4406,7 @@ mod tests {
             session_id,
             nav_id,
         ));
+        let first_job_id = jobs().snapshot().last().unwrap().id;
         assert!(register_download_url_for_test(
             &second,
             &second_url,
@@ -2763,7 +4422,7 @@ mod tests {
                 &first,
                 session_id,
                 nav_id,
-                None,
+                Some(first_job_id),
                 Err("Сайт оборвал загрузку.".to_string()),
             )
         }
@@ -3017,7 +4676,7 @@ mod tests {
     #[test]
     fn jobs_match_windows_paths_case_insensitively() {
         let mut jobs = Jobs::default();
-        jobs.start(Path::new("Mod.zip"), None);
+        jobs.start(Path::new("Mod.zip"), None, None);
         assert!(jobs.finish(Path::new("mod.zip"), Ok(())).is_some());
     }
 
@@ -3027,11 +4686,11 @@ mod tests {
         let path = temp.path().join("mod.zip");
         std::fs::write(&path, b"old partial").unwrap();
         let mut jobs = Jobs::default();
-        jobs.start(&path, None);
+        jobs.start(&path, None, None);
         let old_id = jobs.items[0].id;
         assert!(jobs.finish(&path, Err("cancelled".to_string())).is_some());
         std::fs::write(&path, b"new download").unwrap();
-        jobs.start(&path, None);
+        jobs.start(&path, None, None);
         assert!(matches!(
             remove_inactive_download(&path, old_id, &jobs),
             InactiveRemoval::Replaced
@@ -3045,11 +4704,11 @@ mod tests {
         let path = temp.path().join("mod.zip");
         std::fs::write(&path, b"old partial").unwrap();
         let mut jobs = Jobs::default();
-        jobs.start(&path, None);
+        jobs.start(&path, None, None);
         let old_id = jobs.items[0].id;
 
         std::fs::write(&path, b"finished replacement").unwrap();
-        jobs.start(&path, None);
+        jobs.start(&path, None, None);
         let replacement = jobs.finish(&path, Ok(())).expect("наша загрузка");
         assert_eq!(replacement.state, DownloadJobState::Done);
 
@@ -3069,7 +4728,7 @@ mod tests {
         let mut jobs = Jobs::default();
         let path = PathBuf::from("mod.zip");
         assert!(jobs.finish(&path, Ok(())).is_none(), "не наша загрузка");
-        jobs.start(&path, None);
+        jobs.start(&path, None, None);
         assert!(jobs.finish(&path, Ok(())).is_some());
         assert!(jobs.finish(&path, Ok(())).is_none(), "второй раз не отдаём");
     }
@@ -3078,7 +4737,7 @@ mod tests {
     fn failed_download_keeps_its_reason() {
         let mut jobs = Jobs::default();
         let path = PathBuf::from("mod.zip");
-        jobs.start(&path, Some(request("a")));
+        jobs.start(&path, Some(request("a")), None);
         let failed = jobs
             .finish(&path, Err("Загрузка зависла".to_string()))
             .unwrap();
@@ -3086,7 +4745,7 @@ mod tests {
         assert_eq!(failed.error.as_deref(), Some("Загрузка зависла"));
         assert!(jobs.ready().is_empty(), "оборванный архив ставить нечего");
         // Тот же файл скачали заново — это новая загрузка.
-        jobs.start(&path, Some(request("a")));
+        jobs.start(&path, Some(request("a")), None);
         assert_eq!(jobs.downloading(), vec![path]);
         assert_eq!(jobs.snapshot().len(), 1);
     }
@@ -3097,11 +4756,11 @@ mod tests {
         // новая загрузка — её помечать нельзя.
         let mut jobs = Jobs::default();
         let path = PathBuf::from("mod.zip");
-        jobs.start(&path, Some(request("a")));
+        jobs.start(&path, Some(request("a")), None);
         let failed = jobs
             .finish(&path, Err("Сайт не отдал файл.".to_string()))
             .unwrap();
-        jobs.start(&path, Some(request("a")));
+        jobs.start(&path, Some(request("a")), None);
         assert!(
             jobs.explain(failed.id, "Файл загрузки пропал".to_string())
                 .is_none()
@@ -3109,7 +4768,7 @@ mod tests {
         assert_eq!(jobs.downloading(), vec![path.clone()], "новая идёт дальше");
 
         let mut jobs = Jobs::default();
-        jobs.start(&path, None);
+        jobs.start(&path, None, None);
         let failed = jobs
             .finish(&path, Err("Сайт не отдал файл.".to_string()))
             .unwrap();
@@ -3134,10 +4793,10 @@ mod tests {
     fn many_finished_downloads_do_not_push_out_running_ones() {
         let mut jobs = Jobs::default();
         let running = PathBuf::from("running.zip");
-        jobs.start(&running, None);
+        jobs.start(&running, None, None);
         for index in 0..(JOBS_KEEP * 2) {
             let path = PathBuf::from(format!("done-{index}.zip"));
-            jobs.start(&path, None);
+            jobs.start(&path, None, None);
             jobs.finish(&path, Ok(()));
         }
         assert!(jobs.snapshot().len() <= JOBS_KEEP);

@@ -18,6 +18,7 @@ export function requestOf(finding: UpdateFinding): DownloadRequest {
     previewUrl: finding.previewUrl ?? null,
     role: finding.role ?? null,
     modId: finding.modId,
+    origin: null,
   };
 }
 

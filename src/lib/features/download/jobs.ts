@@ -59,11 +59,67 @@ export interface JobRow {
   job: DownloadJob;
   /** «Качается», «Скачан — проверим следом», «Не скачался: …». */
   text: string;
+  /** Карточка → источник → хост оффера → хост адреса запроса. */
+  route: string | null;
+  identityText: string | null;
+  warning: string | null;
+}
+
+function hostOf(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const url = new URL(raw);
+    if (url.host) return url.host.replace(/^www\./i, "").toLowerCase();
+    if (url.protocol === "blob:") return hostOf(url.pathname);
+  } catch {
+    // Адрес запроса мог быть не URL: показываем неизвестный хост, а не ломаем панель.
+  }
+  return null;
+}
+
+function jobRoute(job: DownloadJob): string | null {
+  const origin = job.request?.origin;
+  if (!origin) return null;
+  const card = jobName(job);
+  const source = origin?.source ?? hostOf(job.request?.pageUrl) ?? "неизвестно";
+  const offerHost = origin?.offerHost;
+  const offer = offerHost
+    ? hostOf(offerHost.includes("://") ? offerHost : `https://${offerHost}`) ?? offerHost
+    : hostOf(origin?.offerUrl) ?? "неизвестен";
+  const actual = hostOf(job.actualUrl) ?? "неизвестен";
+  return `${card} → ${source} → ${offer} → адрес запроса: ${actual}`;
+}
+
+function identityText(job: DownloadJob): string {
+  switch (job.identity) {
+    case "matched":
+      return "Совпадает";
+    case "mismatch":
+      return "Не совпадает";
+    default:
+      return "Не проверено";
+  }
+}
+
+function identityWarning(job: DownloadJob): string | null {
+  return job.identity === "mismatch"
+    ? "Запрос пошёл на другой хост, чем ожидался. Проверьте архив перед установкой."
+    : null;
+}
+
+function row(job: DownloadJob, text: string): JobRow {
+  return {
+    job,
+    text,
+    route: jobRoute(job),
+    identityText: job.request?.origin ? identityText(job) : null,
+    warning: identityWarning(job),
+  };
 }
 
 /**
- * Строки списка «Загрузки» в окне: всё, что идёт или ждёт, кроме того, что и так
- * видно в шагах (загрузка открытой страницы и архив, который сейчас проверяем).
+ * Строки списка «Загрузки» в окне: всё, что идёт или ждёт. Загрузка открытой страницы
+ * без origin уже видна в шагах; с origin остаётся здесь ради цепочки и проверки хоста.
  */
 export function jobRows(
   jobs: DownloadJob[],
@@ -77,14 +133,18 @@ export function jobRows(
   const current = jobForPage(jobs, options.currentPage);
   const rows: JobRow[] = [];
   for (const job of jobs) {
-    if (job.path === options.reviewing) continue;
+    const reviewingMismatch = job.path === options.reviewing && job.identity === "mismatch";
+    if (job.path === options.reviewing && !reviewingMismatch) continue;
     if (job.state === "downloading") {
-      if (current && job.path === current.path && !options.reviewing) continue;
-      rows.push({ job, text: "Качается" });
+      if (current && job.path === current.path && !options.reviewing && !job.request?.origin) continue;
+      rows.push(row(job, "Качается"));
     } else if (job.state === "done") {
-      if (options.queued.includes(job.path)) rows.push({ job, text: "Скачан — проверим следом" });
+      if (reviewingMismatch) rows.push(row(job, "Скачан — проверяем архив"));
+      else if (job.identity === "mismatch" || options.queued.includes(job.path)) {
+        rows.push(row(job, "Скачан — проверим следом"));
+      }
     } else if (job.state === "failed" && !options.seen.has(job.path)) {
-      rows.push({ job, text: `Не скачался: ${job.error ?? "сайт не отдал файл"}` });
+      rows.push(row(job, `Не скачался: ${job.error ?? "сайт не отдал файл"}`));
     }
   }
   return rows;

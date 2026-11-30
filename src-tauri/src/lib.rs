@@ -1,3 +1,4 @@
+mod browser_network;
 mod browser_pages;
 mod commands;
 mod error;
@@ -429,6 +430,7 @@ pub fn run() {
             commands::download_window::download_cancel_all,
             commands::download_window::download_focus,
             commands::updates::updates_open_check,
+            commands::updates::updates_confirm_check,
             commands::updates::site_check_focus,
             commands::settings::settings_load,
             commands::window_color::window_background,

@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use bmm_domain::models::{Listing, PriceStatus};
+use bmm_domain::models::{Listing, Offer, OfferKind, PriceStatus};
 use bmm_domain::pricing::PaidDetector;
 use bmm_domain::text::TitleParser;
 
@@ -44,6 +44,37 @@ static DESCRIPTION: LazyLock<Regex> = LazyLock::new(|| {
 /// «In versions 4.1.96:» / «Changes v1.3» в описании.
 static DESCRIPTION_VERSION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:in versions?|changes|version)\s*:?\s*v?(?<v>\d+(?:\.\d+){1,3})\b")
+        .unwrap()
+});
+/// Зеркала — POST-формы: GET по action вернул бы страницу, а не файл.
+static MIRROR_LINKS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<div\b[^>]*class\s*=\s*["'][^"']*\bmirror-links\b[^"']*["'][^>]*>(?<forms>.*?)</div>"#)
+        .unwrap()
+});
+static MIRROR_FORM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<form\b(?<attrs>[^>]*)>(?<body>.*?)</form>").unwrap());
+static FORM_ACTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:^|\s)action\s*=\s*(?:"(?<dq>[^"]*)"|'(?<sq>[^']*)'|(?<bare>[^\s>]+))"#)
+        .unwrap()
+});
+static FORM_METHOD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:^|\s)method\s*=\s*(?:"(?<dq>[^"]*)"|'(?<sq>[^']*)'|(?<bare>[^\s>]+))"#)
+        .unwrap()
+});
+static MIRROR_INPUT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<input\b(?<attrs>[^>]*)>").unwrap());
+static INPUT_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:^|\s)name\s*=\s*(?:"(?<dq>[^"]*)"|'(?<sq>[^']*)'|(?<bare>[^\s>]+))"#)
+        .unwrap()
+});
+static INPUT_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:^|\s)value\s*=\s*(?:"(?<dq>[^"]*)"|'(?<sq>[^']*)'|(?<bare>[^\s>]+))"#)
+        .unwrap()
+});
+static MIRROR_BUTTON: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<button\b[^>]*>(?<text>.*?)</button>").unwrap());
+static HOST_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:https?://)?(?:www\.)?(?<host>[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)\b")
         .unwrap()
 });
 
@@ -135,7 +166,91 @@ pub fn parse_detail(html: &str, basis: &Listing) -> Listing {
     if price != PriceStatus::Unknown {
         listing.price = price;
     }
+    listing.offers = mirror_offers(html);
     listing
+}
+
+fn attribute(attrs: &str, pattern: &Regex) -> Option<String> {
+    let captures = pattern.captures(attrs)?;
+    ["dq", "sq", "bare"].iter().find_map(|name| {
+        captures
+            .name(name)
+            .map(|value| decode(value.as_str()).trim().to_string())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+/// Имя зеркала из подписи кнопки, без `www`, схемы и пути.
+fn mirror_host(text: &str) -> Option<String> {
+    let host = HOST_IN_TEXT
+        .captures(&clean(text))?
+        .name("host")?
+        .as_str()
+        .to_ascii_lowercase();
+    Some(host.strip_prefix("www.").unwrap_or(&host).to_string())
+}
+
+fn mirror_offers(html: &str) -> Vec<Offer> {
+    let Some(block) = MIRROR_LINKS
+        .captures(html)
+        .and_then(|captures| captures.name("forms"))
+    else {
+        return Vec::new();
+    };
+    let mut offers = Vec::new();
+    for form in MIRROR_FORM.captures_iter(block.as_str()) {
+        let (Some(attrs), Some(body)) = (form.name("attrs"), form.name("body")) else {
+            continue;
+        };
+        if !attribute(attrs.as_str(), &FORM_METHOD)
+            .is_some_and(|method| method.eq_ignore_ascii_case("POST"))
+        {
+            continue;
+        }
+        let Some(action) = attribute(attrs.as_str(), &FORM_ACTION) else {
+            continue;
+        };
+        let Some(mut url) = join_url(BASE, &action) else {
+            continue;
+        };
+        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        // Только чистый HTTPS-релей без credentials и query-токенов; CSRF живёт
+        // в теле POST. Подменённый data-action или подписанный action не берём.
+        if url.scheme() != "https"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || (host != "modhub.us" && !host.ends_with(".modhub.us"))
+            || url.path().trim_end_matches('/') != "/mod/download"
+        {
+            continue;
+        }
+        url.set_fragment(None);
+        let Some(host) = MIRROR_BUTTON
+            .captures(body.as_str())
+            .and_then(|captures| captures.name("text"))
+            .and_then(|text| mirror_host(text.as_str()))
+        else {
+            continue;
+        };
+        let file_id = MIRROR_INPUT.captures_iter(body.as_str()).find_map(|input| {
+            let attrs = input.name("attrs")?;
+            (attribute(attrs.as_str(), &INPUT_NAME)? == "upload_id")
+                .then(|| attribute(attrs.as_str(), &INPUT_VALUE))
+                .flatten()
+        });
+        let offer = Offer {
+            kind: OfferKind::ExternalHost,
+            host,
+            url: url.clone(),
+            host_file_id: file_id,
+            size_bytes: None,
+        };
+        if !offers.contains(&offer) {
+            offers.push(offer);
+        }
+    }
+    offers
 }
 
 /// Версия мода из описания. «Game version: 0.38» и «BeamNG version 0.40» — версия
@@ -382,6 +497,66 @@ mod tests {
             "«mods.to» — не автор"
         );
         assert_eq!(detail.game_version.as_deref(), Some("0.39"));
+    }
+
+    #[test]
+    fn detail_turns_post_mirror_form_into_external_offer_without_csrf() {
+        use bmm_domain::models::{Offer, OfferKind};
+
+        let html = fixture("mod-bmw-m8-real.html");
+        let detail = parse_detail(&html, &page("bmw-m8-cs-039"));
+
+        assert_eq!(
+            detail.offers,
+            vec![Offer {
+                kind: OfferKind::ExternalHost,
+                host: "mods.to".to_string(),
+                url: url::Url::parse("https://www.modhub.us/mod/download").unwrap(),
+                host_file_id: Some("425874".to_string()),
+                size_bytes: None,
+            }],
+            "POST-зеркало — оффер, а CSRF не часть ссылки"
+        );
+        assert_ne!(detail.price, PriceStatus::Paid);
+    }
+
+    #[test]
+    fn mirror_offers_reject_get_foreign_insecure_ambiguous_and_tokenized_forms() {
+        let mut accepted = Vec::new();
+        for (name, attrs) in [
+            (
+                "GET",
+                r#"action="https://www.modhub.us/mod/download" method="GET""#,
+            ),
+            (
+                "foreign",
+                r#"action="https://evil.example/mod/download" method="POST""#,
+            ),
+            (
+                "http",
+                r#"action="http://www.modhub.us/mod/download" method="POST""#,
+            ),
+            (
+                "data-action",
+                r#"data-action="https://www.modhub.us/mod/download" method="POST""#,
+            ),
+            (
+                "query token",
+                r#"action="https://www.modhub.us/mod/download?token=secret" method="POST""#,
+            ),
+            (
+                "credentials",
+                r#"action="https://user:password@www.modhub.us/mod/download" method="POST""#,
+            ),
+        ] {
+            let html = format!(
+                r#"<div class="mirror-links"><form {attrs}><input name="upload_id" value="425874"><button>mods.to</button></form></div>"#
+            );
+            if !mirror_offers(&html).is_empty() {
+                accepted.push(name);
+            }
+        }
+        assert!(accepted.is_empty(), "неверные формы приняты: {accepted:?}");
     }
 
     #[test]

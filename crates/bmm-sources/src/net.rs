@@ -880,6 +880,15 @@ fn sniff_meta_charset(bytes: &[u8]) -> Option<String> {
 
 pub fn is_challenge_page(text: &str) -> bool {
     let lower = text.to_lowercase();
+    // Настоящий challenge DOM однозначен даже рядом с WAF-текстом.
+    const STRUCTURE: &[&str] = &[
+        "id=\"challenge-form\"",
+        "id=\"challenge-running\"",
+        "id=\"challenge-stage\"",
+    ];
+    if STRUCTURE.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
     let title = lower
         .split_once("<title")
         .and_then(|(_, rest)| rest.split_once('>'))
@@ -889,31 +898,31 @@ pub fn is_challenge_page(text: &str) -> bool {
     const TITLES: &[&str] = &[
         "just a moment",
         "один момент",
-        "attention required",
         "checking your browser",
         "подтвердите, что вы человек",
     ];
     if TITLES.iter().any(|marker| title.contains(marker)) {
         return true;
     }
-    // Структура челленджа однозначна даже без заголовка.
-    const STRUCTURE: &[&str] = &[
-        "id=\"challenge-form\"",
-        "id=\"challenge-running\"",
-        "id=\"challenge-stage\"",
-    ];
-    if STRUCTURE.iter().any(|marker| lower.contains(marker)) {
-        return true;
+    // Фразы ищем только на короткой странице: в длинном описании мода они
+    // ничего не доказывают. Cloudflare-скрипты и WAF-текст сами по себе не
+    // являются признаками проверки.
+    if lower.len() >= 4096 {
+        return false;
     }
-    // Фразы проверки ищем только на короткой странице: в длинном описании мода
-    // они ничего не доказывают.
     const PHRASES: &[&str] = &[
         "проверяем, человек ли вы",
+        "подтвердите, что вы человек",
         "verify you are human",
+        "checking browser",
+        "checking your browser",
         "checking if the site connection is secure",
         "needs to review the security of your connection",
     ];
-    lower.len() < 4096 && PHRASES.iter().any(|marker| lower.contains(marker))
+    if PHRASES.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -1079,6 +1088,9 @@ pub struct PoliteFetcher {
     hosts: Mutex<HashMap<String, Arc<HostEntry>>>,
     sources: Mutex<HashMap<String, SourceState>>,
     cache: Mutex<HashMap<String, CacheEntry>>,
+    /// Один запрос источника за раз: cache check, transport и публикация статуса
+    /// образуют одну атомарную для этого source последовательность.
+    source_gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl PoliteFetcher {
@@ -1089,6 +1101,7 @@ impl PoliteFetcher {
             hosts: Mutex::new(HashMap::new()),
             sources: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
+            source_gates: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1213,6 +1226,14 @@ impl PoliteFetcher {
             .clone()
     }
 
+    fn source_gate(&self, source: &str) -> Arc<Mutex<()>> {
+        let mut gates = lock(&self.source_gates);
+        gates
+            .entry(source.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
     pub fn get(&self, source: &str, url: &Url) -> FetchResult {
         self.fetch(source, url, None, &NEVER)
     }
@@ -1257,6 +1278,24 @@ impl PoliteFetcher {
         self.fetch(source, url, None, cancel)
     }
 
+    /// Принудительная проверка после «я прошёл»: всегда свежий транспортный запрос,
+    /// без чтения и валидаторов кэша. Общая очередь и пауза хоста сохраняются; снимаем
+    /// только нашу паузу после сбоев и human-check, но не `Retry-After` самого сайта.
+    pub fn recheck_source(&self, source: &str, url: &Url) -> FetchResult {
+        self.recheck_source_if(source, url, &|_| true)
+    }
+
+    /// Свежая проверка после «я прошёл», принимающая только доверенный final URL.
+    /// Проверка идёт до challenge-detection, кэша и публикации успешного статуса.
+    pub fn recheck_source_if(
+        &self,
+        source: &str,
+        url: &Url,
+        accept_final: &dyn Fn(&Url) -> bool,
+    ) -> FetchResult {
+        self.fetch_inner(source, url, None, &NEVER, true, accept_final)
+    }
+
     pub fn post_form_cancellable(
         &self,
         source: &str,
@@ -1278,302 +1317,414 @@ impl PoliteFetcher {
         form: Option<Vec<(String, String)>>,
         cancel: &AtomicBool,
     ) -> FetchResult {
-        let secure = secure_request_url(url);
-        let url = &secure;
-        let key = cache_key(url, form.as_deref());
-        if cancel.load(Ordering::Relaxed) {
-            return cancelled();
-        }
-        if let Some(response) = self.cached(&key) {
-            return FetchResult::ok(response);
-        }
-        let entry = self.host_entry(url);
-        {
-            let mut inner = lock(&entry.inner);
-            if let Some(until) = inner.blocked_until
-                && until > Instant::now()
-            {
-                let wait = until.duration_since(Instant::now());
-                let message = inner
-                    .message
-                    .clone()
-                    .unwrap_or_else(|| format!("Сайт отдыхает ещё {}.", wait_text(wait)));
-                // Пауза после сбоев соединения: подпись — по ним, а не «отдыхает».
-                let unreachable = inner
-                    .reach
-                    .filter(|_| !inner.blocked_by_site)
-                    .map(|reach| (reach, inner.last_unreachable.unwrap_or_else(Instant::now)));
-                drop(inner);
-                if let Some((reach, at)) = unreachable {
-                    return self.unreachable(source, url, reach, at, Some(until));
-                }
-                self.remember(
-                    source,
-                    SourceStatus::Unavailable,
-                    Some(message.clone()),
-                    Some(until),
-                );
-                return FetchResult::failed(SourceStatus::Unavailable, message);
-            }
-            if inner.status == SourceStatus::NeedsHumanCheck {
-                if inner
-                    .human_until
-                    .is_none_or(|until| until <= Instant::now())
-                {
-                    *inner = HostInner::default();
-                } else {
-                    let message = inner
-                        .message
-                        .clone()
-                        .unwrap_or_else(|| "Сайт просит подтвердить, что вы человек.".to_string());
-                    self.remember(
-                        source,
-                        SourceStatus::NeedsHumanCheck,
-                        Some(message.clone()),
-                        inner.human_until,
-                    );
-                    return FetchResult::failed(SourceStatus::NeedsHumanCheck, message);
-                }
-            }
-        }
-        // Очередь сайта ждём так, чтобы отмена её прерывала: иначе остановленный поиск
-        // стоял бы за чужим долгим запросом и потом всё равно ходил на сайт.
-        let _guard = loop {
+        self.fetch_inner(source, url, form, cancel, false, &|_| true)
+    }
+
+    fn fetch_inner(
+        &self,
+        source: &str,
+        url: &Url,
+        form: Option<Vec<(String, String)>>,
+        cancel: &AtomicBool,
+        recheck: bool,
+        accept_final: &dyn Fn(&Url) -> bool,
+    ) -> FetchResult {
+        let source_gate = self.source_gate(source);
+        let _source_guard = loop {
             if cancel.load(Ordering::Relaxed) {
                 return cancelled();
             }
-            match entry.gate.try_lock() {
+            match source_gate.try_lock() {
                 Ok(guard) => break guard,
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(CANCEL_POLL),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    break poisoned.into_inner();
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(CANCEL_POLL);
+                }
             }
         };
-        if let Some(response) = self.cached(&key) {
-            return FetchResult::ok(response);
-        }
-        let passes_at_start = entry.passes.load(Ordering::SeqCst);
-        let mut retried_after_pass = false;
-        let mut conditional = form
-            .is_none()
-            .then(|| self.cache_validators(&key))
-            .flatten();
-        if !self.wait_for_slot(&entry, url, cancel) {
-            return cancelled();
-        }
-
-        let mut last_message = "Сайт не ответил.".to_string();
-        let mut last_reach: Option<Reach> = None;
-        let mut next_attempt = 0;
-        while next_attempt <= self.options.retries {
-            let attempt = next_attempt;
-            next_attempt += 1;
+        // Снимок делаем уже под source guard: другой запрос этого source не может
+        // изменить challenge между ожиданием guard и началом recheck.
+        let expected_challenged = if recheck {
+            self.challenged_url(source)
+        } else {
+            None
+        };
+        let result = (|| {
+            let secure = secure_request_url(url);
+            let url = &secure;
+            let key = cache_key(url, form.as_deref());
             if cancel.load(Ordering::Relaxed) {
                 return cancelled();
             }
-            let result = match &form {
-                Some(form) => {
-                    let pairs: Vec<(&str, &str)> = form
-                        .iter()
-                        .map(|(key, value)| (key.as_str(), value.as_str()))
-                        .collect();
-                    self.fetcher.post_form_cancellable(url, &pairs, cancel)
-                }
-                None => match &conditional {
-                    Some((etag, last_modified)) => self.fetcher.get_conditional_cancellable(
-                        url,
-                        etag.as_deref(),
-                        last_modified.as_deref(),
-                        cancel,
-                    ),
-                    None => self.fetcher.get_cancellable(url, cancel),
-                },
-            };
-            lock(&entry.inner).last_request = Some(Instant::now());
-            // Отменённый прогон не должен менять общий статус сайта и кэш:
-            // новый поиск может идти уже с другим состоянием.
-            if cancel.load(Ordering::Relaxed) {
-                return cancelled();
+            if !recheck && let Some(response) = self.cached(&key) {
+                return FetchResult::ok(response);
             }
-            match result {
-                Err(FetchError::Cancelled) => return cancelled(),
-                Ok(response) => {
-                    if cancel.load(Ordering::Relaxed) {
-                        return cancelled();
-                    }
-                    // Провайдер подменил сайт страницей о блокировке: это не ответ сайта,
-                    // и повтор не поможет.
-                    if reach::is_block_page(
-                        url,
-                        response.status,
-                        &response.final_url,
-                        &response.text,
-                    ) {
-                        last_reach = Some(Reach::BlockPage);
-                        break;
-                    }
+            let entry = self.host_entry(url);
+            if let Some(result) = self.blocked_failure(&entry, source, url, recheck) {
+                return result;
+            }
+            {
+                let mut inner = lock(&entry.inner);
+                if recheck {
+                    // Не трогаем last_request и gate: recheck ждёт свою очередь и паузу.
+                    inner.failures = 0;
+                    inner.human_until = None;
+                    if inner
+                        .blocked_until
+                        .is_none_or(|until| until <= Instant::now())
                     {
-                        let mut inner = lock(&entry.inner);
-                        inner.last_answer = Some(Instant::now());
+                        inner.blocked_until = None;
+                        inner.blocked_by_site = false;
+                        inner.status = SourceStatus::Ok;
+                        inner.message = None;
                         inner.reach = None;
                     }
-                    last_reach = None;
-                    if response.status == 304 {
-                        if let Some(cached) = self.use_cached_not_modified(&key, &response) {
-                            let mut inner = lock(&entry.inner);
-                            inner.failures = 0;
-                            inner.status = SourceStatus::Ok;
-                            inner.message = None;
-                            self.remember(source, SourceStatus::Ok, None, None);
-                            return FetchResult::ok(cached);
-                        }
-                        // Сохранённую страницу вытеснили, пока шёл запрос: сайт не виноват.
-                        // Просим страницу целиком — той же попыткой, без сбоя.
-                        if conditional.take().is_some() {
-                            next_attempt = attempt;
-                            continue;
-                        }
-                        last_message =
-                            "Сайт ответил «не изменилось» без сохранённой страницы.".to_string();
-                        break;
-                    }
-                    if is_challenge_page(&response.text)
-                        && !retried_after_pass
-                        && entry.passes.load(Ordering::SeqCst) != passes_at_start
+                } else if inner.status == SourceStatus::NeedsHumanCheck {
+                    if inner
+                        .human_until
+                        .is_none_or(|until| until <= Instant::now())
                     {
-                        // Заглушку принёс запрос, начатый до того, как человек прошёл
-                        // проверку: пробуем ещё раз уже с пропуском.
-                        retried_after_pass = true;
-                        next_attempt = attempt; // повтор не считается попыткой
-                        continue;
-                    }
-                    if is_challenge_page(&response.text) {
-                        let message = "Сайт просит подтвердить, что вы человек.".to_string();
-                        let until = Instant::now() + self.options.cooldown;
-                        let mut inner = lock(&entry.inner);
-                        inner.status = SourceStatus::NeedsHumanCheck;
-                        inner.message = Some(message.clone());
-                        inner.human_until = Some(until);
+                        *inner = HostInner::default();
+                    } else {
+                        let message = inner.message.clone().unwrap_or_else(|| {
+                            "Сайт просит подтвердить, что вы человек.".to_string()
+                        });
                         self.remember(
                             source,
                             SourceStatus::NeedsHumanCheck,
                             Some(message.clone()),
-                            Some(until),
+                            inner.human_until,
                         );
-                        if form.is_none()
-                            && let Some(state) = lock(&self.sources).get_mut(source)
-                        {
-                            state.challenged_url = Some(url.clone());
-                        }
-                        return FetchResult {
-                            status: SourceStatus::NeedsHumanCheck,
-                            response: Some(response),
-                            message: Some(message),
-                            reach: None,
-                        };
+                        return FetchResult::failed(SourceStatus::NeedsHumanCheck, message);
                     }
-                    if matches!(response.status, 429 | 503) {
-                        last_message = format!(
-                            "Сайт перегружен (код {}), попробуем позже.",
-                            response.status
-                        );
-                        let can_retry = attempt < self.options.retries;
-                        if let Some(blocked) =
-                            self.block_for_retry_after(&entry, source, &response, can_retry)
-                        {
-                            return blocked;
-                        }
-                        if can_retry {
-                            let wait = response
-                                .retry_after
-                                .unwrap_or_else(|| self.retry_backoff(attempt));
-                            if !pause(wait.min(self.options.max_backoff), cancel) {
-                                return cancelled();
-                            }
-                            continue;
-                        }
-                    } else if matches!(response.status, 502 | 504 | 520..=524) {
-                        // Шлюз/Cloudflare моргнул: ровно один повтор.
-                        // Retry-After важнее нашей паузы, а при retries = 0 спать не за что.
-                        last_message =
-                            format!("Сайт временно недоступен (код {}).", response.status);
-                        let can_retry = attempt < self.options.retries.min(1);
-                        if let Some(blocked) =
-                            self.block_for_retry_after(&entry, source, &response, can_retry)
-                        {
-                            return blocked;
-                        }
-                        if can_retry {
-                            let wait = response
-                                .retry_after
-                                .unwrap_or_else(|| self.retry_backoff(attempt));
-                            if !pause(wait.min(self.options.max_backoff), cancel) {
-                                return cancelled();
-                            }
-                            continue;
-                        }
-                        break;
-                    } else {
-                        let success = (200..300).contains(&response.status);
-                        if success {
-                            // Пустая страница — заглушка или «ничего не найдено»: кэшировать
-                            // её на полчаса значит столько же времени отдавать пустоту.
-                            if !response.text.trim().is_empty() {
-                                self.store_cache(key, response.clone(), self.options.cache_ttl);
-                            }
-                            let mut inner = lock(&entry.inner);
-                            inner.failures = 0;
-                            inner.status = SourceStatus::Ok;
-                            inner.message = None;
-                            self.remember(source, SourceStatus::Ok, None, None);
-                            return FetchResult::ok(response);
-                        }
-                        if matches!(response.status, 404 | 410) {
-                            // Мёртвую страницу запоминаем ненадолго: иначе проверка
-                            // обновлений дёргает каждый такой мод заново каждые 1,5–2,5 с.
-                            self.store_cache(key, response.clone(), NEGATIVE_CACHE_TTL);
-                            let mut inner = lock(&entry.inner);
-                            inner.failures = 0;
-                            inner.status = SourceStatus::Ok;
-                            self.remember(source, SourceStatus::Ok, None, None);
-                            return FetchResult::ok(response);
-                        }
-                        // 403, 500 и прочие коды повтором не лечатся: сразу отступаем,
-                        // а не стучимся ещё дважды без паузы.
-                        last_message = format!("Сайт вернул ошибку {}.", response.status);
-                        break;
-                    }
-                }
-                Err(error) => {
-                    if cancel.load(Ordering::Relaxed) {
-                        return cancelled();
-                    }
-                    last_message = error.user_message();
-                    last_reach = match &error {
-                        FetchError::Unreachable(reach) => Some(*reach),
-                        _ => None,
-                    };
-                    // Повторяем и таймаут, и обрыв соединения. Прочие ошибки (слишком большой ответ,
-                    // неверный адрес) повтором не лечатся. Без сети повторять незачем.
-                    if attempt < self.options.retries
-                        && matches!(
-                            error,
-                            FetchError::Timeout | FetchError::Network | FetchError::Unreachable(_)
-                        )
-                        && !matches!(error, FetchError::Unreachable(Reach::Offline))
-                    {
-                        if !pause(self.retry_backoff(attempt), cancel) {
-                            return cancelled();
-                        }
-                        continue;
-                    }
-                    break;
                 }
             }
+            // Очередь сайта ждём так, чтобы отмена её прерывала: иначе остановленный поиск
+            // стоял бы за чужим долгим запросом и потом всё равно ходил на сайт.
+            let _guard = loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return cancelled();
+                }
+                match entry.gate.try_lock() {
+                    Ok(guard) => break guard,
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                        break poisoned.into_inner();
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(CANCEL_POLL),
+                }
+            };
+            // Пока ждали gate, предыдущий запрос мог назначить Retry-After. Повторяем
+            // проверку после захвата очереди и до паузы/transport; собственную паузу
+            // recheck по-прежнему обходит.
+            if let Some(result) = self.blocked_failure(&entry, source, url, recheck) {
+                return result;
+            }
+            if !recheck && let Some(response) = self.cached(&key) {
+                return FetchResult::ok(response);
+            }
+            let passes_at_start = entry.passes.load(Ordering::SeqCst);
+            let mut retried_after_pass = false;
+            let mut conditional = if recheck {
+                None
+            } else {
+                form.is_none()
+                    .then(|| self.cache_validators(&key))
+                    .flatten()
+            };
+            if !self.wait_for_slot(&entry, url, cancel) {
+                return cancelled();
+            }
+
+            let mut last_message = "Сайт не ответил.".to_string();
+            let mut last_reach: Option<Reach> = None;
+            let mut next_attempt = 0;
+            while next_attempt <= self.options.retries {
+                let attempt = next_attempt;
+                next_attempt += 1;
+                if cancel.load(Ordering::Relaxed) {
+                    return cancelled();
+                }
+                let result = match &form {
+                    Some(form) => {
+                        let pairs: Vec<(&str, &str)> = form
+                            .iter()
+                            .map(|(key, value)| (key.as_str(), value.as_str()))
+                            .collect();
+                        self.fetcher.post_form_cancellable(url, &pairs, cancel)
+                    }
+                    None => match &conditional {
+                        Some((etag, last_modified)) => self.fetcher.get_conditional_cancellable(
+                            url,
+                            etag.as_deref(),
+                            last_modified.as_deref(),
+                            cancel,
+                        ),
+                        None => self.fetcher.get_cancellable(url, cancel),
+                    },
+                };
+                lock(&entry.inner).last_request = Some(Instant::now());
+                // Отменённый прогон не должен менять общий статус сайта и кэш:
+                // новый поиск может идти уже с другим состоянием.
+                if cancel.load(Ordering::Relaxed) {
+                    return cancelled();
+                }
+                match result {
+                    Err(FetchError::Cancelled) => return cancelled(),
+                    Ok(response) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            return cancelled();
+                        }
+                        if !accept_final(&response.final_url) {
+                            self.restore_human_check(source, url);
+                            return FetchResult::failed(
+                                SourceStatus::NeedsHumanCheck,
+                                "Сайт просит подтвердить, что вы человек.",
+                            );
+                        }
+                        // Challenge важнее любого известного HTTP-кода: сайт может отдать
+                        // проверку вместе с 304/404/410/5xx. Статус 0 у браузера значит «не смог
+                        // прочитать ответ», а не успех, и не доказывает challenge.
+                        let challenge = response.status != 0 && is_challenge_page(&response.text);
+                        // Провайдер подменил сайт страницей о блокировке: это не ответ сайта,
+                        // и повтор не поможет. Но challenge, в том числе с кодом 451, важнее.
+                        if !challenge
+                            && reach::is_block_page(
+                                url,
+                                response.status,
+                                &response.final_url,
+                                &response.text,
+                            )
+                        {
+                            last_reach = Some(Reach::BlockPage);
+                            break;
+                        }
+                        {
+                            let mut inner = lock(&entry.inner);
+                            inner.last_answer = Some(Instant::now());
+                            inner.reach = None;
+                        }
+                        last_reach = None;
+                        if challenge
+                            && !retried_after_pass
+                            && entry.passes.load(Ordering::SeqCst) != passes_at_start
+                        {
+                            // Заглушку принёс запрос, начатый до того, как человек прошёл
+                            // проверку: пробуем ещё раз уже с пропуском.
+                            retried_after_pass = true;
+                            next_attempt = attempt; // повтор не считается попыткой
+                            continue;
+                        }
+                        if challenge {
+                            let message = "Сайт просит подтвердить, что вы человек.".to_string();
+                            let until = Instant::now() + self.options.cooldown;
+                            let mut inner = lock(&entry.inner);
+                            inner.status = SourceStatus::NeedsHumanCheck;
+                            inner.message = Some(message.clone());
+                            inner.human_until = Some(until);
+                            self.remember(
+                                source,
+                                SourceStatus::NeedsHumanCheck,
+                                Some(message.clone()),
+                                Some(until),
+                            );
+                            if form.is_none()
+                                && let Some(state) = lock(&self.sources).get_mut(source)
+                            {
+                                state.challenged_url = Some(url.clone());
+                            }
+                            return FetchResult {
+                                status: SourceStatus::NeedsHumanCheck,
+                                response: Some(response),
+                                message: Some(message),
+                                reach: None,
+                            };
+                        }
+                        if response.status == 304 {
+                            if !recheck
+                                && let Some(cached) = self.use_cached_not_modified(&key, &response)
+                            {
+                                let mut inner = lock(&entry.inner);
+                                inner.failures = 0;
+                                inner.status = SourceStatus::Ok;
+                                inner.message = None;
+                                self.remember(source, SourceStatus::Ok, None, None);
+                                return FetchResult::ok(cached);
+                            }
+                            // Сохранённую страницу вытеснили, пока шёл запрос: сайт не виноват.
+                            // Просим страницу целиком — той же попыткой, без сбоя.
+                            if conditional.take().is_some() {
+                                next_attempt = attempt;
+                                continue;
+                            }
+                            last_message = "Сайт ответил «не изменилось» без сохранённой страницы."
+                                .to_string();
+                            break;
+                        }
+                        if matches!(response.status, 429 | 503) {
+                            last_message = format!(
+                                "Сайт перегружен (код {}), попробуем позже.",
+                                response.status
+                            );
+                            let can_retry = attempt < self.options.retries;
+                            if let Some(blocked) =
+                                self.block_for_retry_after(&entry, source, &response, can_retry)
+                            {
+                                return blocked;
+                            }
+                            if can_retry {
+                                let wait = response
+                                    .retry_after
+                                    .unwrap_or_else(|| self.retry_backoff(attempt));
+                                if !pause(wait.min(self.options.max_backoff), cancel) {
+                                    return cancelled();
+                                }
+                                continue;
+                            }
+                        } else if matches!(response.status, 502 | 504 | 520..=524) {
+                            // Шлюз/Cloudflare моргнул: ровно один повтор.
+                            // Retry-After важнее нашей паузы, а при retries = 0 спать не за что.
+                            last_message =
+                                format!("Сайт временно недоступен (код {}).", response.status);
+                            let can_retry = attempt < self.options.retries.min(1);
+                            if let Some(blocked) =
+                                self.block_for_retry_after(&entry, source, &response, can_retry)
+                            {
+                                return blocked;
+                            }
+                            if can_retry {
+                                let wait = response
+                                    .retry_after
+                                    .unwrap_or_else(|| self.retry_backoff(attempt));
+                                if !pause(wait.min(self.options.max_backoff), cancel) {
+                                    return cancelled();
+                                }
+                                continue;
+                            }
+                            break;
+                        } else {
+                            let success = (200..300).contains(&response.status);
+                            if success {
+                                // Пустая страница — заглушка или «ничего не найдено»: кэшировать
+                                // её на полчаса значит столько же времени отдавать пустоту.
+                                if !response.text.trim().is_empty() {
+                                    self.store_cache(key, response.clone(), self.options.cache_ttl);
+                                }
+                                let mut inner = lock(&entry.inner);
+                                inner.failures = 0;
+                                inner.status = SourceStatus::Ok;
+                                inner.message = None;
+                                inner.blocked_until = None;
+                                inner.blocked_by_site = false;
+                                self.remember(source, SourceStatus::Ok, None, None);
+                                return FetchResult::ok(response);
+                            }
+                            if matches!(response.status, 404 | 410) {
+                                // Мёртвую страницу запоминаем ненадолго: иначе проверка
+                                // обновлений дёргает каждый такой мод заново каждые 1,5–2,5 с.
+                                self.store_cache(key, response.clone(), NEGATIVE_CACHE_TTL);
+                                let mut inner = lock(&entry.inner);
+                                inner.failures = 0;
+                                inner.status = SourceStatus::Ok;
+                                inner.blocked_until = None;
+                                inner.blocked_by_site = false;
+                                self.remember(source, SourceStatus::Ok, None, None);
+                                return FetchResult::ok(response);
+                            }
+                            if response.status == 403 {
+                                // Обычный отказ сайта — не Cloudflare и не повод для капчи.
+                                last_reach = Some(Reach::BlockPage);
+                                break;
+                            }
+                            // 500 и прочие коды повтором не лечатся: сразу отступаем,
+                            // а не стучимся ещё дважды без паузы.
+                            last_message = format!("Сайт вернул ошибку {}.", response.status);
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            return cancelled();
+                        }
+                        last_message = error.user_message();
+                        last_reach = match &error {
+                            FetchError::Unreachable(reach) => Some(*reach),
+                            _ => None,
+                        };
+                        // Повторяем и таймаут, и обрыв соединения. Прочие ошибки (слишком большой ответ,
+                        // неверный адрес) повтором не лечатся. Без сети повторять незачем.
+                        if attempt < self.options.retries
+                            && matches!(
+                                error,
+                                FetchError::Timeout
+                                    | FetchError::Network
+                                    | FetchError::Unreachable(_)
+                            )
+                            && !matches!(error, FetchError::Unreachable(Reach::Offline))
+                        {
+                            if !pause(self.retry_backoff(attempt), cancel) {
+                                return cancelled();
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+            match last_reach {
+                Some(reach) => self.mark_unreachable(&entry, source, url, reach),
+                None => self.mark_failure(&entry, source, last_message),
+            }
+        })();
+        if recheck && result.status != SourceStatus::Ok {
+            // Cleanup — часть той же последовательности source: следующий fetch
+            // увидит уже восстановленный challenge и удалённый stale cache.
+            let key = cache_key(&secure_request_url(url), None);
+            lock(&self.cache).remove(&key);
+            if let Some(challenged) = expected_challenged {
+                self.restore_human_check(source, &challenged);
+            }
         }
-        match last_reach {
-            Some(reach) => self.mark_unreachable(&entry, source, url, reach),
-            None => self.mark_failure(&entry, source, last_message),
+        result
+    }
+
+    /// Действующая пауза сайта. `recheck` обходит только нашу паузу после сбоев,
+    /// но никогда — `Retry-After`, назначенный самим сайтом.
+    fn blocked_failure(
+        &self,
+        entry: &HostEntry,
+        source: &str,
+        url: &Url,
+        recheck: bool,
+    ) -> Option<FetchResult> {
+        let inner = lock(&entry.inner);
+        let now = Instant::now();
+        let until = inner.blocked_until.filter(|until| *until > now)?;
+        if recheck && !inner.blocked_by_site {
+            return None;
         }
+        let wait = until.duration_since(now);
+        let message = inner
+            .message
+            .clone()
+            .unwrap_or_else(|| format!("Сайт отдыхает ещё {}.", wait_text(wait)));
+        // Пауза после сбоев соединения: подпись — по ним, а не «отдыхает».
+        let unreachable = inner
+            .reach
+            .filter(|_| !inner.blocked_by_site)
+            .map(|reach| (reach, inner.last_unreachable.unwrap_or(now)));
+        drop(inner);
+        if let Some((reach, at)) = unreachable {
+            return Some(self.unreachable(source, url, reach, at, Some(until)));
+        }
+        self.remember(
+            source,
+            SourceStatus::Unavailable,
+            Some(message.clone()),
+            Some(until),
+        );
+        Some(FetchResult::failed(SourceStatus::Unavailable, message))
     }
 
     /// Вежливая пауза между запросами к сайту. `false` — пока ждали, пришла отмена.
@@ -1861,6 +2012,33 @@ impl PoliteFetcher {
         }
         lock(&self.sources).insert(source.to_string(), SourceState::default());
     }
+
+    /// Вернуть проверку «вы человек?» после неудачной принудительной проверки.
+    /// Ответ по этому адресу мог оказаться чужим редиректом, поэтому его кэш тоже убираем.
+    pub fn restore_human_check(&self, source: &str, url: &Url) {
+        let message = "Сайт просит подтвердить, что вы человек.".to_string();
+        let until = Instant::now() + self.options.cooldown;
+        if let Some(host) = url.host_str() {
+            let hosts = lock(&self.hosts);
+            if let Some(entry) = hosts.get(&host.to_lowercase()) {
+                let mut inner = lock(&entry.inner);
+                inner.status = SourceStatus::NeedsHumanCheck;
+                inner.message = Some(message.clone());
+                inner.human_until = Some(until);
+            }
+        }
+        self.remember(
+            source,
+            SourceStatus::NeedsHumanCheck,
+            Some(message),
+            Some(until),
+        );
+        if let Some(state) = lock(&self.sources).get_mut(source) {
+            state.challenged_url = Some(url.clone());
+        }
+        let key = cache_key(&secure_request_url(url), None);
+        lock(&self.cache).remove(&key);
+    }
 }
 
 /// Освобождает место под новую страницу. `false` — страницу не кешируем:
@@ -1973,6 +2151,7 @@ mod tests {
 
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicUsize;
 
     fn read_request(stream: &mut TcpStream) -> String {
         let mut data = Vec::new();
@@ -2123,6 +2302,42 @@ mod tests {
     }
 
     #[test]
+    fn cloudflare_waf_block_is_not_a_human_check() {
+        const WAF_BLOCK: &str = r#"<!DOCTYPE html>
+<html lang="en-US">
+<head><meta charset="UTF-8"><title>Attention Required! | Cloudflare</title></head>
+<body>
+<h1>Attention Required!</h1>
+<p>Sorry, you have been blocked</p>
+<p>This website is using a security service to protect itself from online attacks.</p>
+<p>Ray ID: 8c4f2a1b9e0d1234</p>
+</body></html>"#;
+
+        assert!(
+            !is_challenge_page(WAF_BLOCK),
+            "WAF-отказ с титулом Attention Required не требует ручной проверки"
+        );
+        assert!(
+            !is_challenge_page(
+                "<html><head><title>Attention Required! | Cloudflare</title></head><body>Security service</body></html>"
+            ),
+            "Attention Required сам по себе не означает challenge"
+        );
+
+        let fake = FakeFetcher::new(vec![Ok(response(403, WAF_BLOCK))]);
+        let mut opts = options();
+        opts.retries = 0;
+        let polite = PoliteFetcher::new(fake.clone(), opts);
+        let result = polite.get("site", &url("https://example.org/private"));
+
+        assert_eq!(result.status, SourceStatus::Unavailable);
+        assert_eq!(result.reach, Some(Reach::BlockPage));
+        assert_eq!(polite.challenged_url("site"), None);
+        assert!(result.response.is_none());
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn routes_modland_pages_to_browser_and_the_rest_to_plain() {
         let plain = FakeFetcher::new(vec![
             Ok(response(200, "plain")),
@@ -2214,6 +2429,36 @@ mod tests {
     }
 
     #[test]
+    fn strong_challenge_markers_win_over_waf_block_text() {
+        let cases = [
+            (
+                "challenge form with access denied",
+                r#"<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body><form id="challenge-form" action="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"><input name="cf-turnstile-response"></form><p>Access denied</p></body></html>"#,
+            ),
+            (
+                "running challenge with blocked text",
+                r#"<html><body><div id="challenge-running">Checking browser…</div><p>Sorry, you have been blocked</p></body></html>"#,
+            ),
+            (
+                "challenge stage with blocked text",
+                r#"<html><body><div id="challenge-stage">Verify you are human</div><p>Access denied</p></body></html>"#,
+            ),
+            (
+                "human verification phrase with WAF text",
+                r#"<html><body><h1>Verify you are human</h1><p>Sorry, you have been blocked</p></body></html>"#,
+            ),
+            (
+                "browser check title with WAF text",
+                r#"<html><head><title>Checking your browser</title></head><body><p>Access denied</p></body></html>"#,
+            ),
+        ];
+
+        for (name, html) in cases {
+            assert!(is_challenge_page(html), "{name}: {html}");
+        }
+    }
+
+    #[test]
     fn challenge_markers_do_not_fire_on_normal_pages() {
         assert!(is_challenge_page(
             "<html><body>Needs to review the security of your connection before proceeding.</body></html>"
@@ -2221,13 +2466,34 @@ mod tests {
         assert!(is_challenge_page(
             "<html><body><div id=\"challenge-running\"></div></body></html>"
         ));
-        // Обычная карточка мода с подключённым скриптом Cloudflare — не проверка.
-        assert!(!is_challenge_page(
-            "<html><head><title>Мод</title><script src=\"/cdn-cgi/challenge-platform/scripts/precursor/main.js\"></script></head><body>BMW E34</body></html>"
-        ));
-        assert!(!is_challenge_page(
-            "<html><body><a href=\"https://example.org/cf-challenge\">challenge</a></body></html>"
-        ));
+        // Обычная короткая карточка мода с Cloudflare-скриптами — не проверка.
+        for html in [
+            r#"<html><head><title>Мод</title><script src="/cdn-cgi/challenge-platform/scripts/precursor/main.js"></script></head><body>BMW E34</body></html>"#,
+            r#"<html><head><title>Мод</title><script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script></head><body>BMW E34</body></html>"#,
+            r#"<html><body><div class="cf-chl-widget">BMW E34</div></body></html>"#,
+            r#"<html><body><a href="https://example.org/cf-challenge">challenge</a></body></html>"#,
+        ] {
+            assert!(!is_challenge_page(html), "{html}");
+        }
+    }
+
+    #[test]
+    fn long_page_with_strong_challenge_markers_is_a_challenge() {
+        let body = "x".repeat(4096);
+        let titled =
+            format!("<html><head><title>Just a moment...</title></head><body>{body}</body></html>");
+        assert!(
+            is_challenge_page(&titled),
+            "сильный title остаётся признаком challenge на длинной странице"
+        );
+
+        let dom = format!(
+            r#"<html><head><title>BMW E34</title></head><body><div id="challenge-running"></div>{body}</body></html>"#
+        );
+        assert!(
+            is_challenge_page(&dom),
+            "сильный DOM-marker не зависит от длины страницы"
+        );
     }
 
     #[test]
@@ -2300,6 +2566,21 @@ mod tests {
                 .push(format!("POST {url} {form:?}"));
             let mut responses = self.responses.lock().unwrap();
             responses.remove(0)
+        }
+    }
+
+    struct CallbackFetcher<F> {
+        calls: AtomicUsize,
+        get: F,
+    }
+
+    impl<F> PageFetcher for CallbackFetcher<F>
+    where
+        F: Fn(&Url, usize) -> Result<RawResponse, FetchError> + Send + Sync,
+    {
+        fn get(&self, url: &Url) -> Result<RawResponse, FetchError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            (self.get)(url, call)
         }
     }
 
@@ -2523,6 +2804,115 @@ mod tests {
     }
 
     #[test]
+    fn status_and_html_matrix_separates_challenges_from_site_errors() {
+        const NORMAL: &str = "<html><head><title>BMW E34</title></head><body>mod</body></html>";
+        const CHALLENGE: &str = "<html><head><title>Just a moment...</title></head><body><div id=\"challenge-form\">verify you are human</div></body></html>";
+        let cases = [
+            (200, NORMAL, SourceStatus::Ok, true, None),
+            (200, CHALLENGE, SourceStatus::NeedsHumanCheck, true, None),
+            (403, CHALLENGE, SourceStatus::NeedsHumanCheck, true, None),
+            (304, CHALLENGE, SourceStatus::NeedsHumanCheck, true, None),
+            (404, CHALLENGE, SourceStatus::NeedsHumanCheck, true, None),
+            (410, CHALLENGE, SourceStatus::NeedsHumanCheck, true, None),
+            (0, NORMAL, SourceStatus::Unavailable, false, None),
+            (0, CHALLENGE, SourceStatus::Unavailable, false, None),
+            (
+                403,
+                "<html><body>Forbidden</body></html>",
+                SourceStatus::Unavailable,
+                false,
+                Some(Reach::BlockPage),
+            ),
+            (404, NORMAL, SourceStatus::Ok, true, None),
+            (410, NORMAL, SourceStatus::Ok, true, None),
+            (500, NORMAL, SourceStatus::Unavailable, false, None),
+        ];
+        let page = url("https://example.org/mod");
+
+        for (status, html, expected, has_response, expected_reach) in cases {
+            let fake = FakeFetcher::new(vec![Ok(response(status, html))]);
+            let mut opts = options();
+            opts.retries = 0;
+            let polite = PoliteFetcher::new(fake.clone(), opts);
+            let result = polite.get("site", &page);
+
+            assert_eq!(result.status, expected, "HTTP {status}: {html}");
+            assert_eq!(result.response.is_some(), has_response, "HTTP {status}");
+            assert_eq!(result.reach, expected_reach, "HTTP {status}");
+            assert_eq!(fake.calls.lock().unwrap().len(), 1, "HTTP {status}");
+            if expected == SourceStatus::NeedsHumanCheck {
+                assert_eq!(polite.challenged_url("site"), Some(page.clone()));
+                assert!(
+                    result
+                        .response
+                        .as_ref()
+                        .is_some_and(|response| is_challenge_page(&response.text)),
+                    "challenge не должен выдаваться за обычный контент"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn http_451_challenge_is_human_check_but_plain_451_is_block_page() {
+        const CHALLENGE: &str = "<html><head><title>Just a moment...</title></head><body><div id=\"challenge-form\">verify you are human</div></body></html>";
+        const PLAIN: &str = "<html><head><title>Unavailable For Legal Reasons</title></head><body>451</body></html>";
+        let cases = [
+            (451, CHALLENGE, SourceStatus::NeedsHumanCheck, true, None),
+            (
+                451,
+                PLAIN,
+                SourceStatus::Unavailable,
+                false,
+                Some(Reach::BlockPage),
+            ),
+        ];
+        let page = url("https://example.org/mod");
+
+        for (status, html, expected, has_response, expected_reach) in cases {
+            let fake = FakeFetcher::new(vec![Ok(response(status, html))]);
+            let mut opts = options();
+            opts.retries = 0;
+            let polite = PoliteFetcher::new(fake.clone(), opts);
+            let result = polite.get("site", &page);
+
+            assert_eq!(result.status, expected, "HTTP {status}: {html}");
+            assert_eq!(result.response.is_some(), has_response, "HTTP {status}");
+            assert_eq!(result.reach, expected_reach, "HTTP {status}");
+            assert_eq!(fake.calls.lock().unwrap().len(), 1, "HTTP {status}");
+            if expected == SourceStatus::NeedsHumanCheck {
+                assert_eq!(polite.challenged_url("site"), Some(page.clone()));
+            } else {
+                assert_eq!(polite.challenged_url("site"), None);
+            }
+        }
+    }
+
+    #[test]
+    fn plain_403_is_a_block_page_not_a_human_check() {
+        let fake = FakeFetcher::new(vec![Ok(response(403, "<html>Forbidden</html>"))]);
+        let mut opts = options();
+        opts.retries = 0;
+        opts.failure_limit = 1;
+        let polite = PoliteFetcher::new(fake.clone(), opts);
+        let page = url("https://example.org/private");
+
+        let result = polite.get("site", &page);
+
+        assert_eq!(result.status, SourceStatus::Unavailable);
+        assert_ne!(result.status, SourceStatus::NeedsHumanCheck);
+        assert_eq!(result.reach, Some(Reach::BlockPage));
+        assert_eq!(polite.reach_of("site"), Some(Reach::BlockPage));
+        assert_eq!(polite.challenged_url("site"), None);
+        assert!(result.response.is_none());
+        assert_eq!(
+            fake.calls.lock().unwrap().len(),
+            1,
+            "plain 403 не повторяем"
+        );
+    }
+
+    #[test]
     fn retries_overloaded_then_succeeds() {
         let fake = FakeFetcher::new(vec![
             Ok(response(503, "busy")),
@@ -2679,6 +3069,96 @@ mod tests {
             fake.calls.lock().unwrap().len(),
             1,
             "Retry-After соблюдается и без повторов"
+        );
+    }
+
+    #[test]
+    fn recheck_waiting_for_gate_honors_retry_after_set_by_previous_request() {
+        struct RacingRetryAfter {
+            started: Mutex<std::sync::mpsc::Sender<()>>,
+            release: Mutex<std::sync::mpsc::Receiver<()>>,
+            calls: AtomicUsize,
+        }
+
+        impl PageFetcher for RacingRetryAfter {
+            fn get(&self, url: &Url) -> Result<RawResponse, FetchError> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.started.lock().unwrap().send(()).unwrap();
+                    self.release.lock().unwrap().recv().unwrap();
+                    let mut busy = response_at(url, "slow down");
+                    busy.status = 429;
+                    busy.retry_after = Some(Duration::from_secs(60));
+                    Ok(busy)
+                } else {
+                    Ok(response_at(url, "recheck must not be sent"))
+                }
+            }
+        }
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let fake = Arc::new(RacingRetryAfter {
+            started: Mutex::new(started_tx),
+            release: Mutex::new(release_rx),
+            calls: AtomicUsize::new(0),
+        });
+        let mut opts = options();
+        opts.retries = 0;
+        opts.max_backoff = Duration::from_millis(50);
+        let polite = Arc::new(PoliteFetcher::new(fake.clone(), opts));
+        let page = url("https://example.org/mod");
+        let ordinary = {
+            let polite = polite.clone();
+            let page = page.clone();
+            std::thread::spawn(move || polite.get("site", &page))
+        };
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Собственная пауза должна быть видна и обойдена recheck до ожидания gate.
+        // Сброс failures — observable отметка прохода initial host gate, пока
+        // обычный запрос продолжает удерживать очередь.
+        let entry = polite.host_entry(&page);
+        {
+            let mut inner = lock(&entry.inner);
+            inner.failures = 1;
+            inner.blocked_until = Some(Instant::now() + Duration::from_secs(60));
+            inner.blocked_by_site = false;
+            inner.status = SourceStatus::Unavailable;
+        }
+        let recheck = {
+            let polite = polite.clone();
+            let page = page.clone();
+            // Другой source не блокируется per-source guard, но очередь хоста общая:
+            // recheck успевает пройти initial gate и ждёт уже Retry-After post-gate.
+            std::thread::spawn(move || polite.recheck_source("recheck", &page))
+        };
+        let waited = Instant::now();
+        while lock(&entry.inner).failures != 0 {
+            assert!(
+                waited.elapsed() < Duration::from_secs(5),
+                "recheck не прошёл initial host gate"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        release_tx.send(()).unwrap();
+        let blocked = ordinary.join().unwrap();
+        let result = recheck.join().unwrap();
+
+        assert_eq!(blocked.status, SourceStatus::Unavailable);
+        assert_eq!(result.status, SourceStatus::Unavailable);
+        assert!(
+            result
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("подождать")),
+            "{:?}",
+            result.message
+        );
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            1,
+            "recheck не должен уходить в transport после нового Retry-After"
         );
     }
 
@@ -2910,7 +3390,7 @@ mod tests {
     }
 
     #[test]
-    fn challenge_phrase_in_long_description_is_not_a_challenge() {
+    fn long_description_with_phrase_and_normal_title_is_not_a_challenge() {
         let long = format!(
             "<html><head><title>BMW E34</title></head><body>{}</body></html>",
             "Описание мода. verify you are human. ".repeat(200)
@@ -3278,6 +3758,374 @@ mod tests {
         assert_eq!(polite.status_of("site"), SourceStatus::Ok);
         assert_eq!(polite.get("site", &page).status, SourceStatus::Ok);
         assert_eq!(fake.calls.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn successful_recheck_clears_our_host_cooldown_for_the_next_url() {
+        for status in [200, 404, 410] {
+            let page = url("https://example.org/mod");
+            let next = url("https://example.org/next");
+            let text = if status == 200 {
+                "<html>ok</html>"
+            } else {
+                "missing"
+            };
+            let fake = FakeFetcher::new(vec![
+                Err(FetchError::Network),
+                Err(FetchError::Network),
+                Err(FetchError::Network),
+                Ok(response_at(&page, text)),
+                Ok(response_at(&next, "next page")),
+            ]);
+            let mut opts = options();
+            opts.retries = 0;
+            opts.cooldown = Duration::from_secs(600);
+            let polite = PoliteFetcher::new(fake.clone(), opts);
+            for _ in 0..3 {
+                assert_eq!(polite.get("site", &page).status, SourceStatus::Unavailable);
+            }
+            assert_eq!(polite.status_of("site"), SourceStatus::Unavailable);
+
+            let fresh = polite.recheck_source("site", &page);
+            assert_eq!(fresh.status, SourceStatus::Ok, "HTTP {status}");
+            let following = polite.get("site", &next);
+
+            assert_eq!(
+                following.status,
+                SourceStatus::Ok,
+                "HTTP {status}: own cooldown остался после успешного recheck: {:?}",
+                following.message
+            );
+            assert_eq!(following.response.unwrap().text, "next page");
+            assert_eq!(fake.calls.lock().unwrap().len(), 5, "HTTP {status}");
+        }
+    }
+
+    #[test]
+    fn recheck_rejects_foreign_final_before_challenge_cache_or_status() {
+        let page = url("https://example.org/file/abc?from=download");
+        let challenge = "<html><head><title>Just a moment...</title></head></html>";
+        let mut foreign = response_at(&page, challenge);
+        foreign.final_url = url("https://evil.example/file/abc");
+        let fake = FakeFetcher::new(vec![
+            Ok(response_at(&page, challenge)),
+            Ok(foreign),
+            Ok(response_at(&page, "trusted page")),
+        ]);
+        let mut opts = options();
+        opts.retries = 0;
+        let polite = PoliteFetcher::new(fake.clone(), opts);
+        assert_eq!(
+            polite.get("site", &page).status,
+            SourceStatus::NeedsHumanCheck
+        );
+        let key = cache_key(&page, None);
+        let status_at_validation = Mutex::new(None);
+        let cached_at_validation = Mutex::new(None);
+
+        let result = polite.recheck_source_if("site", &page, &|final_url| {
+            *status_at_validation.lock().unwrap() = Some(polite.status_of("site"));
+            *cached_at_validation.lock().unwrap() = Some(polite.cached(&key).is_some());
+            final_url.host_str() == Some("example.org")
+        });
+
+        assert_eq!(result.status, SourceStatus::NeedsHumanCheck);
+        assert!(
+            result.response.is_none(),
+            "валидатор должен опередить challenge"
+        );
+        assert_eq!(
+            *status_at_validation.lock().unwrap(),
+            Some(SourceStatus::NeedsHumanCheck)
+        );
+        assert_eq!(*cached_at_validation.lock().unwrap(), Some(false));
+        assert_eq!(polite.status_of("site"), SourceStatus::NeedsHumanCheck);
+        assert_eq!(polite.challenged_url("site"), Some(page.clone()));
+        assert_eq!(fake.calls.lock().unwrap().len(), 2);
+
+        polite.reset_source("site", &page);
+        let following = polite.get("site", &page);
+        assert_eq!(following.status, SourceStatus::Ok);
+        assert_eq!(following.response.unwrap().text, "trusted page");
+        assert_eq!(
+            fake.calls.lock().unwrap().len(),
+            3,
+            "чужой ответ не кэшируется"
+        );
+    }
+
+    #[test]
+    fn recheck_accepts_trusted_final_with_query() {
+        let page = url("https://example.org/file/abc?from=download");
+        let trusted = url("https://download.example.org/file/abc?from=download&token=fresh");
+        let mut response = response_at(&page, "trusted page");
+        response.final_url = trusted.clone();
+        let fake = FakeFetcher::new(vec![Ok(response)]);
+        let mut opts = options();
+        opts.retries = 0;
+        let polite = PoliteFetcher::new(fake.clone(), opts);
+
+        let result = polite.recheck_source_if("site", &page, &|final_url| {
+            final_url.scheme() == "https"
+                && final_url
+                    .host_str()
+                    .is_some_and(|host| host == "example.org" || host.ends_with(".example.org"))
+        });
+
+        assert_eq!(result.status, SourceStatus::Ok);
+        assert_eq!(result.response.unwrap().final_url, trusted);
+        assert_eq!(polite.status_of("site"), SourceStatus::Ok);
+        let cached = polite.get("site", &page);
+        assert_eq!(cached.status, SourceStatus::Ok);
+        assert_eq!(
+            cached.response.unwrap().final_url,
+            url("https://download.example.org/file/abc?from=download&token=fresh")
+        );
+        assert_eq!(
+            fake.calls.lock().unwrap().len(),
+            1,
+            "trusted ответ кэшируется"
+        );
+    }
+
+    #[test]
+    fn same_source_recheck_blocks_cache_read_until_it_finishes() {
+        const CHALLENGE: &str = "<html><head><title>Just a moment...</title></head></html>";
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let fake = Arc::new(CallbackFetcher {
+            calls: AtomicUsize::new(0),
+            get: move |request_url: &Url, call: usize| match call {
+                0 => Ok(response_at(request_url, "cached page")),
+                1 => Ok(response_at(request_url, CHALLENGE)),
+                2 => {
+                    started_tx.send(()).unwrap();
+                    release_rx.lock().unwrap().recv().unwrap();
+                    Err(FetchError::Network)
+                }
+                _ => panic!("неожиданный транспортный вызов {call}"),
+            },
+        });
+        let mut opts = options();
+        opts.retries = 0;
+        let polite = Arc::new(PoliteFetcher::new(fake.clone(), opts));
+        let page = url("https://cached.example/mod");
+        let challenge = url("https://cached.example/challenge");
+
+        assert_eq!(polite.get("site", &page).status, SourceStatus::Ok);
+        assert_eq!(
+            polite.get("site", &challenge).status,
+            SourceStatus::NeedsHumanCheck
+        );
+        assert_eq!(polite.challenged_url("site"), Some(challenge.clone()));
+
+        let recheck = {
+            let polite = polite.clone();
+            let page = page.clone();
+            std::thread::spawn(move || polite.recheck_source("site", &page))
+        };
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let second = {
+            let polite = polite.clone();
+            let page = page.clone();
+            std::thread::spawn(move || {
+                entered_tx.send(()).unwrap();
+                let result = polite.get("site", &page);
+                done_tx.send(result).unwrap();
+            })
+        };
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = done_rx.recv_timeout(Duration::from_millis(100));
+        let completed_before_release = early.is_ok();
+        let calls_before_release = fake.calls.load(Ordering::SeqCst);
+
+        release_tx.send(()).unwrap();
+        let recheck_result = recheck.join().unwrap();
+        let second_result = match early {
+            Ok(result) => result,
+            Err(_) => done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        };
+        second.join().unwrap();
+
+        assert!(
+            !completed_before_release,
+            "второй запрос того же source прочитал cache до завершения recheck"
+        );
+        assert_eq!(calls_before_release, 3);
+        assert_eq!(recheck_result.status, SourceStatus::Unavailable);
+        assert_eq!(second_result.status, SourceStatus::NeedsHumanCheck);
+        assert_eq!(polite.status_of("site"), SourceStatus::NeedsHumanCheck);
+        assert_eq!(polite.challenged_url("site"), Some(challenge));
+        assert!(polite.cached(&cache_key(&page, None)).is_none());
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn stale_recheck_failure_does_not_erase_newer_success() {
+        const CHALLENGE: &str = "<html><head><title>Just a moment...</title></head></html>";
+
+        for newer_status in [200, 404, 410] {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = Mutex::new(release_rx);
+            let fake = Arc::new(CallbackFetcher {
+                calls: AtomicUsize::new(0),
+                get: move |request_url: &Url, call: usize| match call {
+                    0 => Ok(response_at(request_url, "cached page")),
+                    1 => Ok(response_at(request_url, CHALLENGE)),
+                    2 => {
+                        started_tx.send(()).unwrap();
+                        release_rx.lock().unwrap().recv().unwrap();
+                        Err(FetchError::Network)
+                    }
+                    3 => {
+                        let mut newer = response_at(request_url, "newer page");
+                        newer.status = newer_status;
+                        Ok(newer)
+                    }
+                    _ => panic!("неожиданный транспортный вызов {call}"),
+                },
+            });
+            let mut opts = options();
+            opts.retries = 0;
+            let polite = Arc::new(PoliteFetcher::new(fake.clone(), opts));
+            let page = url("https://cached.example/mod");
+            let challenge = url("https://cached.example/challenge");
+            let newer = url("https://newer.example/mod");
+
+            assert_eq!(polite.get("site", &page).status, SourceStatus::Ok);
+            assert_eq!(
+                polite.get("site", &challenge).status,
+                SourceStatus::NeedsHumanCheck
+            );
+            assert_eq!(polite.challenged_url("site"), Some(challenge));
+
+            let recheck = {
+                let polite = polite.clone();
+                let page = page.clone();
+                std::thread::spawn(move || polite.recheck_source("site", &page))
+            };
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let newer_request = {
+                let polite = polite.clone();
+                let newer = newer.clone();
+                std::thread::spawn(move || {
+                    entered_tx.send(()).unwrap();
+                    let result = polite.get("site", &newer);
+                    done_tx.send(result).unwrap();
+                })
+            };
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let early = done_rx.recv_timeout(Duration::from_millis(100));
+            let completed_before_release = early.is_ok();
+            let calls_before_release = fake.calls.load(Ordering::SeqCst);
+
+            release_tx.send(()).unwrap();
+            let recheck_result = recheck.join().unwrap();
+            let newer_result = match early {
+                Ok(result) => result,
+                Err(_) => done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            };
+            newer_request.join().unwrap();
+
+            assert!(
+                !completed_before_release,
+                "newer success того же source вошёл в transport до завершения recheck"
+            );
+            assert_eq!(calls_before_release, 3);
+            assert_eq!(recheck_result.status, SourceStatus::Unavailable);
+            assert_eq!(newer_result.status, SourceStatus::Ok, "HTTP {newer_status}");
+            assert_eq!(newer_result.response.unwrap().text, "newer page");
+            assert_eq!(polite.status_of("site"), SourceStatus::Ok);
+            assert_eq!(polite.challenged_url("site"), None);
+            assert!(polite.cached(&cache_key(&page, None)).is_none());
+            let cached_newer = polite.get("site", &newer);
+            assert_eq!(cached_newer.status, SourceStatus::Ok);
+            assert_eq!(cached_newer.response.unwrap().text, "newer page");
+            assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
+        }
+    }
+
+    #[test]
+    fn other_source_success_does_not_suppress_recheck_cleanup() {
+        const CHALLENGE: &str = "<html><head><title>Just a moment...</title></head></html>";
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let fake = Arc::new(CallbackFetcher {
+            calls: AtomicUsize::new(0),
+            get: move |request_url: &Url, call: usize| match call {
+                0 => Ok(response_at(request_url, "cached page")),
+                1 => Ok(response_at(request_url, CHALLENGE)),
+                2 => {
+                    started_tx.send(()).unwrap();
+                    release_rx.lock().unwrap().recv().unwrap();
+                    Err(FetchError::Network)
+                }
+                3 => Ok(response_at(request_url, "other page")),
+                _ => panic!("неожиданный транспортный вызов {call}"),
+            },
+        });
+        let mut opts = options();
+        opts.retries = 0;
+        let polite = Arc::new(PoliteFetcher::new(fake.clone(), opts));
+        let page = url("https://cached.example/mod");
+        let challenge = url("https://cached.example/challenge");
+        let other = url("https://other.example/mod");
+
+        assert_eq!(polite.get("site", &page).status, SourceStatus::Ok);
+        assert_eq!(
+            polite.get("site", &challenge).status,
+            SourceStatus::NeedsHumanCheck
+        );
+        assert_eq!(polite.challenged_url("site"), Some(challenge.clone()));
+
+        let recheck = {
+            let polite = polite.clone();
+            let page = page.clone();
+            std::thread::spawn(move || polite.recheck_source("site", &page))
+        };
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let other_request = {
+            let polite = polite.clone();
+            let other = other.clone();
+            std::thread::spawn(move || {
+                entered_tx.send(()).unwrap();
+                let result = polite.get("other", &other);
+                done_tx.send(result).unwrap();
+            })
+        };
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let other_result = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("success другого source не должен ждать recheck");
+        other_request.join().unwrap();
+        assert_eq!(other_result.status, SourceStatus::Ok);
+        assert_eq!(other_result.response.unwrap().text, "other page");
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
+
+        release_tx.send(()).unwrap();
+        let recheck_result = recheck.join().unwrap();
+
+        assert_eq!(recheck_result.status, SourceStatus::Unavailable);
+        assert_eq!(polite.status_of("site"), SourceStatus::NeedsHumanCheck);
+        assert_eq!(polite.challenged_url("site"), Some(challenge));
+        assert!(polite.cached(&cache_key(&page, None)).is_none());
+        assert_eq!(polite.status_of("other"), SourceStatus::Ok);
+        let cached_other = polite.get("other", &other);
+        assert_eq!(cached_other.status, SourceStatus::Ok);
+        assert_eq!(cached_other.response.unwrap().text, "other page");
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
     }
 
     #[test]
@@ -3692,8 +4540,29 @@ mod tests {
         opts.retries = 2;
         opts.backoff = Duration::from_secs(5);
         opts.max_backoff = Duration::from_secs(60);
-        let fetcher = PoliteFetcher::new(site.clone(), opts);
+        let fetcher = Arc::new(PoliteFetcher::new(site.clone(), opts));
         let cancel = Arc::new(AtomicBool::new(false));
+        let runner = {
+            let fetcher = fetcher.clone();
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                fetcher.get_cancellable(
+                    "site",
+                    &Url::parse("https://site.test/x").unwrap(),
+                    &cancel,
+                )
+            })
+        };
+        // Под нагрузкой stopper мог выставить cancel до того, как основной поток
+        // вообще начнёт fetch. Ждём именно первый запрос и отменяем уже backoff.
+        let waited = Instant::now();
+        while site.calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                waited.elapsed() < Duration::from_secs(5),
+                "первый запрос не начался"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let stopper = {
             let cancel = cancel.clone();
             std::thread::spawn(move || {
@@ -3702,8 +4571,7 @@ mod tests {
             })
         };
         let started = Instant::now();
-        let result =
-            fetcher.get_cancellable("site", &Url::parse("https://site.test/x").unwrap(), &cancel);
+        let result = runner.join().unwrap();
         stopper.join().unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(1),

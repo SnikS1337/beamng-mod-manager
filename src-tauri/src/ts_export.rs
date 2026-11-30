@@ -42,7 +42,8 @@ fn declarations(cfg: &Config) -> Vec<String> {
     use crate::commands::app_update::{AppUpdateDto, AppUpdateManifestDto, AppUpdateStateDto};
     use crate::commands::download_progress::DownloadProgress;
     use crate::commands::download_window::{
-        DownloadJob, DownloadJobState, DownloadPanelEvent, DownloadRequest,
+        DownloadIdentity, DownloadJob, DownloadJobState, DownloadOrigin, DownloadPanelEvent,
+        DownloadRequest,
     };
     use crate::commands::downloads::DownloadReady;
     use crate::commands::incoming::{
@@ -69,10 +70,12 @@ fn declarations(cfg: &Config) -> Vec<String> {
         AppError::decl(cfg),
         SettingsDto::decl(cfg),
         ImageCacheDto::decl(cfg),
+        DownloadOrigin::decl(cfg),
         DownloadRequest::decl(cfg),
         DownloadPanelEvent::decl(cfg),
         DownloadProgress::decl(cfg),
         DownloadJobState::decl(cfg),
+        DownloadIdentity::decl(cfg),
         DownloadJob::decl(cfg),
         DownloadReady::decl(cfg),
         AppUpdateManifestDto::decl(cfg),
@@ -127,7 +130,11 @@ fn generated(cfg: &Config) -> String {
         text.push_str(&declaration);
         text.push_str("\n\n");
     }
-    text
+    // ts-rs оставляет пробел после запятой на перенесённых строках. Генерируемый
+    // файл должен проходить `git diff --check`, а не требовать ручной правки.
+    let mut lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    lines.push("");
+    lines.join("\n")
 }
 
 #[test]

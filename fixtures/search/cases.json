@@ -1,0 +1,372 @@
+{
+  "version": 1,
+  "documents": [
+    {
+      "key": "modland:2011-2017-toyota-sienna",
+      "source": "modland",
+      "source_id": "2011-2017-toyota-sienna",
+      "url": "https://www.modland.net/beamng.drive-mods/2011-2017-toyota-sienna.html",
+      "group": "sienna-2011-2017-v1.2"
+    },
+    {
+      "key": "modland:toyota-sienna-2011-2018",
+      "source": "modland",
+      "source_id": "toyota-sienna-2011-2018",
+      "url": "https://www.modland.net/beamng.drive-mods/cars/toyota-sienna-2011-2018.html",
+      "group": "sienna-2011-2017-v2.2"
+    },
+    {
+      "key": "modland:2017-toyota-sienna-xle-premium-10-replaceadd-on",
+      "source": "modland",
+      "source_id": "2017-toyota-sienna-xle-premium-10-replaceadd-on",
+      "url": "https://www.modland.net/gta-5-mods/vehicles/cars/2017-toyota-sienna-xle-premium-10-replaceadd-on.html"
+    },
+    {
+      "key": "modland:toyota-sienna-4",
+      "source": "modland",
+      "source_id": "toyota-sienna-4",
+      "url": "https://www.modland.net/beamng.drive-mods/cars/toyota-sienna-4.html",
+      "group": "sienna-modland-v5.50"
+    },
+    {
+      "key": "modland:toyota-sienna-2018",
+      "source": "modland",
+      "source_id": "toyota-sienna-2018",
+      "url": "https://www.modland.net/beamng.drive-mods/cars/toyota-sienna-2018.html",
+      "group": "sienna-2017-modland-v5.60"
+    },
+    {
+      "key": "modland:toyota-sienna-2019",
+      "source": "modland",
+      "source_id": "toyota-sienna-2019",
+      "url": "https://www.modland.net/beamng.drive-mods/cars/toyota-sienna-2019.html",
+      "group": "sienna-2017-modland-v1.0"
+    },
+    {
+      "key": "stmods:2023_toyota_sienna_by_beamng_andrei_c_for_beamng",
+      "source": "stmods",
+      "source_id": "2023_toyota_sienna_by_beamng_andrei_c_for_beamng",
+      "url": "https://stmods.org/beamng_drive/mods/2023_toyota_sienna_by_beamng_andrei_c_for_beamng/",
+      "group": "sienna-2023-v1.0"
+    },
+    {
+      "key": "stmods:toyota_sienna_2021_2025_by_spadie_for_beamng",
+      "source": "stmods",
+      "source_id": "toyota_sienna_2021_2025_by_spadie_for_beamng",
+      "url": "https://stmods.org/beamng_drive/mods/toyota_sienna_2021_2025_by_spadie_for_beamng/",
+      "group": "sienna-2021-2025-v1.0"
+    },
+    {
+      "key": "stmods:toyota_sienna_2011_2017_by_spadie_for_beamng",
+      "source": "stmods",
+      "source_id": "toyota_sienna_2011_2017_by_spadie_for_beamng",
+      "url": "https://stmods.org/beamng_drive/mods/toyota_sienna_2011_2017_by_spadie_for_beamng/",
+      "group": "sienna-2011-2017-v1.2"
+    },
+    {
+      "key": "modsgaming:133899",
+      "source": "modsgaming",
+      "source_id": "133899",
+      "url": "https://www.modsgaming.us/load/beamng_drive/mashiny/mod_toyota_sienna_2017_v1_0_0_31_x_dlja_beamng_drive/38-1-0-133899",
+      "group": "sienna-2017-mg"
+    },
+    {
+      "key": "modsgaming:141677",
+      "source": "modsgaming",
+      "source_id": "141677",
+      "url": "https://www.modsgaming.us/load/beamng_drive/mashiny/mod_toyota_sienna_2017_v2_0_0_34_x_dlja_beamng_drive/38-1-0-141677",
+      "group": "sienna-2017-mg"
+    },
+    {
+      "key": "modsgaming:160200",
+      "source": "modsgaming",
+      "source_id": "160200",
+      "url": "https://www.modsgaming.us/load/beamng_drive/mashiny/mod_toyota_sienna_2011_2017_v2_2_0_39_x_dlja_beamng_drive/38-1-0-160200",
+      "group": "sienna-2011-2017-v2.2"
+    },
+    {
+      "key": "modsgaming:142469",
+      "source": "modsgaming",
+      "source_id": "142469",
+      "url": "https://www.modsgaming.us/load/beamng_drive/mashiny/mod_toyota_sienna_2024_v1_0_0_34_x_dlja_beamng_drive/38-1-0-142469",
+      "group": "sienna-2024-v1.0"
+    },
+    {
+      "key": "modsgaming:134101",
+      "source": "modsgaming",
+      "source_id": "134101",
+      "url": "https://www.modsgaming.us/load/beamng_drive/mashiny/mod_2023_toyota_sienna_v1_0_0_31_x_dlja_beamng_drive/38-1-0-134101",
+      "group": "sienna-2023-v1.0"
+    },
+    {
+      "key": "modsgaming:128066",
+      "source": "modsgaming",
+      "source_id": "128066",
+      "url": "https://www.modsgaming.us/load/beamng_drive/mashiny/mod_avtomobil_2023_toyota_sienna_v1_0_dlja_beamng_drive/38-1-0-128066",
+      "group": "sienna-2023-v1.0"
+    },
+    {
+      "key": "modsgaming:148563",
+      "source": "modsgaming",
+      "source_id": "148563",
+      "url": "https://www.modsgaming.us/load/beamng_drive/mashiny/mod_toyota_sienna_2021_2025_v1_0_0_36_x_dlja_beamng_drive/38-1-0-148563",
+      "group": "sienna-2021-2025-v1.0"
+    },
+    {
+      "key": "modsgaming:118383",
+      "source": "modsgaming",
+      "source_id": "118383",
+      "url": "https://www.modsgaming.us/load/beamng_drive/mashiny/mod_2023_toyota_sienna_1_0_dlja_beamng_drive/38-1-0-118383",
+      "group": "sienna-2023-v1.0"
+    },
+    {
+      "key": "modsgaming:130575",
+      "source": "modsgaming",
+      "source_id": "130575",
+      "url": "https://www.modsgaming.us/load/beamng_drive/mashiny/mod_avtomobil_toyota_sienna_1_0_0_29_x_dlja_beamng_drive/38-1-0-130575",
+      "group": "sienna-mg-v1.0-0.29"
+    },
+    {
+      "key": "stmods:bmw_e34_by_matissator_for_beamng",
+      "source": "stmods",
+      "source_id": "bmw_e34_by_matissator_for_beamng",
+      "url": "https://stmods.org/beamng_drive/mods/bmw_e34_by_matissator_for_beamng/",
+      "group": "bmw-e34"
+    },
+    {
+      "key": "stmods:bmw_m3_f80_by_domestic_for_beamng",
+      "source": "stmods",
+      "source_id": "bmw_m3_f80_by_domestic_for_beamng",
+      "url": "https://stmods.org/beamng_drive/mods/bmw_m3_f80_by_domestic_for_beamng/",
+      "group": "bmw-m3-f80"
+    },
+    {
+      "key": "modhub:bmw-m8-cs",
+      "source": "modhub",
+      "source_id": "bmw-m8-cs",
+      "url": "https://www.modhub.us/beamng-drive-mods/bmw-m8-cs-039",
+      "group": "bmw-m8-cs"
+    },
+    {
+      "key": "modhub:bmw-m5-g90g99",
+      "source": "modhub",
+      "source_id": "bmw-m5-g90g99",
+      "url": "https://www.modhub.us/beamng-drive-mods/bmw-m5-g90g99",
+      "group": "bmw-m5-g90g99"
+    },
+    {
+      "key": "modhub:bmw-3-series-e92e93-v13",
+      "source": "modhub",
+      "source_id": "bmw-3-series-e92e93-v13",
+      "url": "https://www.modhub.us/beamng-drive-mods/bmw-3-series-e92e93-v13-040x",
+      "group": "bmw-3-series-e92e93"
+    },
+    {
+      "key": "modhub:bmw-m3-e92e93-v13",
+      "source": "modhub",
+      "source_id": "bmw-m3-e92e93-v13",
+      "url": "https://www.modhub.us/beamng-drive-mods/bmw-m3-e92e93-v13-040x",
+      "group": "bmw-m3-e92e93"
+    },
+    {
+      "key": "modhub:bmw-m5-g90g99-v131",
+      "source": "modhub",
+      "source_id": "bmw-m5-g90g99-v131",
+      "url": "https://www.modhub.us/beamng-drive-mods/bmw-m5-g90g99-v131-040x",
+      "group": "bmw-m5-g90g99"
+    },
+    {
+      "key": "modhub:bmw-3-series-e46-coupecabrio-v12",
+      "source": "modhub",
+      "source_id": "bmw-3-series-e46-coupecabrio-v12",
+      "url": "https://www.modhub.us/beamng-drive-mods/bmw-3-series-e46-coupecabrio-v12-040x",
+      "group": "bmw-3-series-e46-coupecabrio"
+    },
+    {
+      "key": "modhub:bmw-3-series-e46-sedanwagon-v15",
+      "source": "modhub",
+      "source_id": "bmw-3-series-e46-sedanwagon-v15",
+      "url": "https://www.modhub.us/beamng-drive-mods/bmw-3-series-e46-sedanwagon-v15-040x",
+      "group": "bmw-3-series-e46-sedanwagon"
+    },
+    {
+      "key": "modhub:bmw-3-series-e46-coupe-cabrio-v12",
+      "source": "modhub",
+      "source_id": "bmw-3-series-e46-coupe-cabrio-v12",
+      "url": "https://www.modhub.us/beamng-drive-mods/bmw-3-series-e46-coupe-cabrio-v12-040x",
+      "group": "bmw-3-series-e46-coupe-cabrio"
+    },
+    {
+      "key": "stmods:karta_gambler_hills_by_bifdro_for_beamng",
+      "source": "stmods",
+      "source_id": "karta_gambler_hills_by_bifdro_for_beamng",
+      "url": "https://stmods.org/beamng_drive/mods/karta_gambler_hills_by_bifdro_for_beamng/",
+      "group": "gambler-hills"
+    }
+  ],
+  "cases": [
+    {
+      "name": "sienna",
+      "query": "sienna",
+      "sources": ["modland", "stmods", "modsgaming"],
+      "search_fixtures": {
+        "modland": "modland/search-real.html",
+        "stmods": "stmods/search-real.html",
+        "modsgaming": "modsgaming/search-real.html"
+      },
+      "home_fixtures": {
+        "modsgaming": "modsgaming/list-real.html"
+      },
+      "relevant": [
+        "modland:2011-2017-toyota-sienna",
+        "modland:toyota-sienna-2011-2018",
+        "modland:toyota-sienna-4",
+        "modland:toyota-sienna-2018",
+        "modland:toyota-sienna-2019",
+        "stmods:2023_toyota_sienna_by_beamng_andrei_c_for_beamng",
+        "stmods:toyota_sienna_2021_2025_by_spadie_for_beamng",
+        "stmods:toyota_sienna_2011_2017_by_spadie_for_beamng",
+        "modsgaming:133899",
+        "modsgaming:141677",
+        "modsgaming:160200",
+        "modsgaming:142469",
+        "modsgaming:134101",
+        "modsgaming:128066",
+        "modsgaming:148563",
+        "modsgaming:118383",
+        "modsgaming:130575"
+      ],
+      "irrelevant": [
+        "modland:2017-toyota-sienna-xle-premium-10-replaceadd-on"
+      ],
+      "duplicate_pairs": [
+        ["modland:toyota-sienna-2011-2018", "modsgaming:160200"],
+        ["stmods:toyota_sienna_2021_2025_by_spadie_for_beamng", "modsgaming:148563"],
+        ["stmods:2023_toyota_sienna_by_beamng_andrei_c_for_beamng", "modsgaming:134101"]
+      ],
+      "details": []
+    },
+    {
+      "name": "sienna 2011-2017",
+      "query": "sienna 2011-2017",
+      "sources": ["modland", "stmods", "modsgaming"],
+      "search_fixtures": {
+        "modland": "modland/search-real.html",
+        "stmods": "stmods/search-real.html",
+        "modsgaming": "modsgaming/search-real.html"
+      },
+      "home_fixtures": {
+        "modsgaming": "modsgaming/list-real.html"
+      },
+      "relevant": [
+        "modland:2011-2017-toyota-sienna",
+        "modland:toyota-sienna-2011-2018",
+        "stmods:toyota_sienna_2011_2017_by_spadie_for_beamng",
+        "modsgaming:160200"
+      ],
+      "irrelevant": [
+        "modland:2017-toyota-sienna-xle-premium-10-replaceadd-on",
+        "modland:toyota-sienna-4",
+        "modland:toyota-sienna-2018",
+        "modland:toyota-sienna-2019",
+        "stmods:2023_toyota_sienna_by_beamng_andrei_c_for_beamng",
+        "stmods:toyota_sienna_2021_2025_by_spadie_for_beamng",
+        "modsgaming:133899",
+        "modsgaming:141677",
+        "modsgaming:142469",
+        "modsgaming:134101",
+        "modsgaming:128066",
+        "modsgaming:148563",
+        "modsgaming:118383",
+        "modsgaming:130575"
+      ],
+      "duplicate_pairs": [
+        ["modland:toyota-sienna-2011-2018", "modsgaming:160200"]
+      ],
+      "details": []
+    },
+    {
+      "name": "bmw m8",
+      "query": "bmw m8",
+      "sources": ["stmods", "modhub"],
+      "search_fixtures": {
+        "stmods": "stmods/search-beamng-2026-10-18.html",
+        "modhub": "modhub/search-bmw-real.html"
+      },
+      "relevant": ["modhub:bmw-m8-cs"],
+      "irrelevant": [
+        "stmods:bmw_e34_by_matissator_for_beamng",
+        "stmods:bmw_m3_f80_by_domestic_for_beamng",
+        "modhub:bmw-m5-g90g99",
+        "modhub:bmw-3-series-e92e93-v13",
+        "modhub:bmw-m3-e92e93-v13",
+        "modhub:bmw-m5-g90g99-v131",
+        "modhub:bmw-3-series-e46-coupecabrio-v12",
+        "modhub:bmw-3-series-e46-sedanwagon-v15",
+        "modhub:bmw-3-series-e46-coupe-cabrio-v12"
+      ],
+      "duplicate_pairs": [],
+      "details": [
+        {
+          "key": "modhub:bmw-m8-cs",
+          "fixture": "modhub/mod-bmw-m8-real.html",
+          "offer_host": "mods.to",
+          "offer_kind": "external_host"
+        }
+      ]
+    },
+    {
+      "name": "bmw m5",
+      "query": "bmw m5",
+      "sources": ["stmods", "modhub"],
+      "search_fixtures": {
+        "stmods": "stmods/search-beamng-2026-10-18.html",
+        "modhub": "modhub/search-bmw-real.html"
+      },
+      "relevant": ["modhub:bmw-m5-g90g99", "modhub:bmw-m5-g90g99-v131"],
+      "irrelevant": [
+        "stmods:bmw_e34_by_matissator_for_beamng",
+        "stmods:bmw_m3_f80_by_domestic_for_beamng",
+        "modhub:bmw-m8-cs",
+        "modhub:bmw-3-series-e92e93-v13",
+        "modhub:bmw-m3-e92e93-v13",
+        "modhub:bmw-3-series-e46-coupecabrio-v12",
+        "modhub:bmw-3-series-e46-sedanwagon-v15",
+        "modhub:bmw-3-series-e46-coupe-cabrio-v12"
+      ],
+      "duplicate_pairs": [],
+      "details": []
+    },
+    {
+      "name": "bmw e34",
+      "query": "bmw e34",
+      "sources": ["stmods"],
+      "search_fixtures": {
+        "stmods": "stmods/search-beamng-2026-10-18.html"
+      },
+      "relevant": ["stmods:bmw_e34_by_matissator_for_beamng"],
+      "irrelevant": ["stmods:bmw_m3_f80_by_domestic_for_beamng"],
+      "duplicate_pairs": [],
+      "details": [
+        {
+          "key": "stmods:bmw_e34_by_matissator_for_beamng",
+          "fixture": "stmods/mod-real.html",
+          "offer_host": "modsfire",
+          "offer_kind": "external_host"
+        }
+      ]
+    },
+    {
+      "name": "gambler hills",
+      "query": "gambler hills",
+      "sources": ["stmods"],
+      "search_fixtures": {
+        "stmods": "stmods/search-karta-gambler-2026-10-28.html"
+      },
+      "relevant": ["stmods:karta_gambler_hills_by_bifdro_for_beamng"],
+      "irrelevant": [],
+      "duplicate_pairs": [],
+      "details": []
+    }
+  ]
+}

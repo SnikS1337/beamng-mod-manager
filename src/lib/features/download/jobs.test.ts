@@ -22,13 +22,23 @@ function request(name: string): DownloadRequest {
     pageUrl: `https://stmods.org/mods/${name}/`,
     previewUrl: null,
     role: null,
+    origin: null,
   };
 }
 
 let nextJobId = 1;
 
 function job(name: string, state: DownloadJob["state"] = "downloading", error: string | null = null): DownloadJob {
-  return { id: nextJobId++, path: `C:/Downloads/${name}.zip`, fileName: `${name}.zip`, request: request(name), state, error };
+  return {
+    id: nextJobId++,
+    path: `C:/Downloads/${name}.zip`,
+    fileName: `${name}.zip`,
+    request: request(name),
+    actualUrl: null,
+    identity: "unverified",
+    state,
+    error,
+  };
 }
 
 const progress = (path: string, received: number, total: number | null = 1000, jobId: number | null = null) => ({
@@ -134,6 +144,88 @@ describe("список загрузок в окне", () => {
     const here = job("second", "failed", "Загрузка зависла");
     const rows = jobRows([here], options({ reviewing: "C:/Downloads/other.zip" }));
     expect(rows.map((row) => row.text)).toEqual(["Не скачался: Загрузка зависла"]);
+  });
+
+  it("mismatch остаётся видимым, пока его архив проверяется", () => {
+    const mismatch = {
+      ...job("BMW M8", "done"),
+      actualUrl: "https://evil.example/car.zip",
+      identity: "mismatch" as const,
+      request: {
+        ...request("BMW M8"),
+        origin: {
+          source: "modhub",
+          sourceId: "bmw-m8-cs",
+          cardId: "modhub:bmw-m8-cs",
+          pageUrl: "https://www.modhub.us/beamng-drive-mods/bmw-m8-cs-039",
+          offerUrl: "https://mods.to/car.zip",
+          offerHost: "mods.to",
+          fileId: null,
+          expectedFileName: null,
+          expectedSizeBytes: null,
+        },
+      },
+    };
+
+    const rows = jobRows([mismatch], options({ reviewing: mismatch.path }));
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0].job.id).toBe(mismatch.id);
+    expect(rows[0].identityText).toBe("Не совпадает");
+    expect(rows[0].warning).toContain("Запрос пошёл на другой хост");
+  });
+
+  it("обновление без origin не показывает выдуманный route и identity", () => {
+    const update = {
+      ...job("Car", "failed", "Сайт оборвал загрузку."),
+      actualUrl: "https://modland.test/car.zip",
+      request: {
+        ...request("Car"),
+        installedVersion: "1.0",
+        latestVersion: "2.0",
+        modId: "car-id",
+      },
+    };
+
+    const [row] = jobRows([update], options());
+
+    expect(row.text).toBe("Не скачался: Сайт оборвал загрузку.");
+    expect(row.route).toBeNull();
+    expect(row.identityText).toBeNull();
+    expect(row.warning).toBeNull();
+  });
+
+  it("показывает происхождение загрузки и предупреждает о другом хосте", () => {
+    const mismatch = {
+      ...job("BMW M8", "done"),
+      actualUrl: "https://evil.example/car.zip",
+      identity: "mismatch" as const,
+      request: {
+        ...request("BMW M8"),
+        origin: {
+          source: "modhub",
+          sourceId: "bmw-m8-cs",
+          cardId: "modhub:bmw-m8-cs",
+          pageUrl: "https://www.modhub.us/beamng-drive-mods/bmw-m8-cs-039",
+          offerUrl: "https://www.modhub.us/mod/download",
+          offerHost: "mods.to",
+          fileId: "425874",
+          expectedFileName: null,
+          expectedSizeBytes: 1234,
+        },
+      },
+    };
+    const [row] = jobRows([mismatch], options({ queued: [mismatch.path] }));
+
+    expect(row).toMatchObject({
+      route: "BMW M8 → modhub → mods.to → адрес запроса: evil.example",
+      identityText: "Не совпадает",
+      warning: "Запрос пошёл на другой хост, чем ожидался. Проверьте архив перед установкой.",
+    });
+    expect(row.job).toMatchObject({
+      actualUrl: "https://evil.example/car.zip",
+      identity: "mismatch",
+    });
   });
 });
 

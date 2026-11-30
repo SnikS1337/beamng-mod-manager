@@ -19,6 +19,7 @@ function request(name: string): DownloadRequest {
     pageUrl: `https://stmods.org/${name}/`,
     previewUrl: null,
     role: "vehicle",
+    origin: null,
   };
 }
 

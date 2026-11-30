@@ -575,23 +575,32 @@ pub async fn search_open_check(
 ) -> Result<bool, AppError> {
     let site = crate::commands::updates::check_site(&source)?;
     let state = state.inner().clone();
+    let challenged = state
+        .search
+        .as_ref()
+        .and_then(|search| search.fetcher.challenged_url(site.id));
+    let url = search_check_url(site, &query, challenged)?;
+    crate::commands::updates::open_site_check(app, state, site, url).await
+}
+
+fn search_check_url(
+    site: crate::commands::updates::CheckSite,
+    query: &str,
+    challenged: Option<Url>,
+) -> Result<Url, AppError> {
+    let home: Url = site
+        .home
+        .parse()
+        .map_err(|_| AppError::new("url", "Некорректный адрес сайта."))?;
     // Без текста (раздел «Машины», «Карты») — туда, где сайт показал проверку, иначе
-    // на главную. Раньше открывался поиск по пустой строке.
-    let url = if query.trim().is_empty() {
-        let home: Url = site
-            .home
-            .parse()
-            .map_err(|_| AppError::new("url", "Некорректный адрес сайта."))?;
-        let challenged = state
-            .search
-            .as_ref()
-            .and_then(|search| search.fetcher.challenged_url(site.id));
+    // на главную. ModsFire текстового поиска не имеет: тоже идёт на challenged/home,
+    // а не на Modland через общий fallback.
+    Ok(if query.trim().is_empty() {
         crate::commands::updates::check_url(site, home, challenged)
     } else {
-        check_search_url(site.id, &query)
-            .ok_or_else(|| AppError::new("url", "Некорректный адрес сайта."))?
-    };
-    crate::commands::updates::open_site_check(app, state, site, url).await
+        check_search_url(site.id, query)
+            .unwrap_or_else(|| crate::commands::updates::check_url(site, home, challenged))
+    })
 }
 
 fn check_search_url(source: &str, query: &str) -> Option<Url> {
@@ -599,6 +608,7 @@ fn check_search_url(source: &str, query: &str) -> Option<Url> {
     match source {
         "modhub" => bmm_sources::sources::modhub::ModHubSource::search_url(query, 1)
             .or_else(|| Url::parse("https://www.modhub.us/category/beamng-drive-mods").ok()),
+        bmm_sources::files::FILE_HOST_SOURCE => None,
         _ => {
             let mut url = Url::parse("https://www.modland.net/search").ok()?;
             url.path_segments_mut().ok()?.push(query);
@@ -938,6 +948,34 @@ fn price_summary(price: PriceSummary) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modsfire_does_not_have_a_modland_text_search_url() {
+        // ModsFire — файлообменник, а не источник поиска. Ручная проверка не должна
+        // уводить человека на Modland только потому, что передан непустой query.
+        assert!(check_search_url("modsfire", "bmw").is_none());
+    }
+
+    #[test]
+    fn modsfire_open_check_uses_its_challenged_page_or_home() {
+        let site = crate::commands::updates::check_site("modsfire").unwrap();
+        let challenged = Url::parse("https://modsfire.com/file/abc?from=download").unwrap();
+        assert_eq!(
+            search_check_url(site, "bmw", Some(challenged.clone())).unwrap(),
+            challenged
+        );
+        assert_eq!(
+            search_check_url(site, "bmw", None).unwrap().as_str(),
+            "https://modsfire.com/"
+        );
+        let foreign = Url::parse("https://www.modland.net/search/bmw").unwrap();
+        assert_eq!(
+            search_check_url(site, "bmw", Some(foreign))
+                .unwrap()
+                .as_str(),
+            "https://modsfire.com/"
+        );
+    }
 
     #[test]
     fn retry_with_same_request_id_keeps_the_new_slot() {

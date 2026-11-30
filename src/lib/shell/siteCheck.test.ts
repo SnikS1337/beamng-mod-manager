@@ -9,6 +9,10 @@ describe("кнопка «Пройти проверку»", () => {
       open: true,
     });
     expect(passButton([], "modhub", "ModHub")).toEqual({ text: "Пройти проверку ModHub", open: false });
+    expect(passButton([], "modsfire", "ModsFire")).toEqual({
+      text: "Пройти проверку ModsFire",
+      open: false,
+    });
   });
 
   it("пока проходят один сайт, другой тоже можно пройти", () => {

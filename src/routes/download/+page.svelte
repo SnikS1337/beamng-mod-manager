@@ -2,7 +2,8 @@
   import { errorText } from "#lib/shell/errorText.js";
   import { onMount } from "svelte";
   import { trapFocus } from "#lib/shell/focus.js";
-  import { updatesDismiss } from "#lib/ipc/updates.js";
+  import { updatesConfirmCheck, updatesDismiss, updatesOpenCheck } from "#lib/ipc/updates.js";
+  import { focusSiteCheck } from "#lib/shell/siteCheck.js";
   import { StaleGuard } from "#lib/features/download/staleGuard.js";
   import { isTauri } from "@tauri-apps/api/core";
   import { emit } from "@tauri-apps/api/event";
@@ -97,6 +98,72 @@
   /** Оборванные загрузки, о которых уже сказано в шагах. */
   let seenFailures = $state(new Set<string>());
   let closeAsk = $state<string | null>(null);
+  type ModsFireCheck = "idle" | "opening" | "retry" | "confirming" | "confirm_retry" | "passed";
+  let modsfireCheck = $state<ModsFireCheck>("idle");
+  let modsfireCheckError = $state<string | null>(null);
+  const modsfirePageHosts = [
+    "stmods.org",
+    "modsgaming.ru",
+    "modsgaming.us",
+    "modsfire.com",
+  ];
+  const modsfireCheckApplies = $derived.by(() => {
+    if (context?.origin?.offerHost?.toLowerCase() === "modsfire") return true;
+    try {
+      const host = new URL(context?.pageUrl ?? "").hostname.toLowerCase();
+      return modsfirePageHosts.some(
+        (allowed) => host === allowed || host.endsWith(`.${allowed}`),
+      );
+    } catch {
+      return false;
+    }
+  });
+  const modsfireCheckBusy = $derived(modsfireCheck === "opening" || modsfireCheck === "confirming");
+  const modsfireCheckLabel = $derived.by(() => {
+    if (modsfireCheck === "opening") return "Открываем проверку…";
+    if (modsfireCheck === "confirming") return "Проверяем…";
+    if (modsfireCheck === "retry" || modsfireCheck === "confirm_retry") {
+      return "Я прошёл — проверить снова";
+    }
+    if (modsfireCheck === "idle") return "Пройти проверку ModsFire";
+    return null;
+  });
+  const modsfireCheckText = $derived.by(() => {
+    if (modsfireCheck === "opening") {
+      return { title: "Открываем проверку ModsFire…", text: "Пройдите её в отдельном окне." };
+    }
+    if (modsfireCheck === "confirming") {
+      return {
+        title: "Проверяем доступ ModsFire…",
+        text: "Повторно проверяем страницу тем же скрытым браузером.",
+      };
+    }
+    if (modsfireCheck === "confirm_retry") {
+      return {
+        title: "ModsFire всё ещё просит проверку",
+        text: "Завершите её в открытом окне и нажмите «Я прошёл — проверить снова».",
+      };
+    }
+    if (modsfireCheck === "retry") {
+      return {
+        title: modsfireCheckError ?? "Проверка ModsFire ещё не завершена",
+        text: modsfireCheckError
+          ? "Откройте или покажите окно проверки, затем нажмите «Я прошёл — проверить снова»."
+          : "Откройте окно проверки, завершите её и нажмите «Я прошёл — проверить снова».",
+      };
+    }
+    if (modsfireCheck === "passed") {
+      return {
+        title: "ModsFire пускает — нажмите Download на странице ещё раз",
+        text: "Программа ничего не нажимает автоматически.",
+      };
+    }
+    return {
+      title: "Файлообменник просит “вы человек?”",
+      text: "Пройдите проверку в отдельном окне. Download на странице нажимаете вы.",
+    };
+  });
+  const modsfireChecks = new StaleGuard();
   // Обновление пачкой: страницы по очереди, архивы копятся, установка — одна в конце.
   let batch = $state<DownloadRequest[]>([]);
   let collected = $state<Collected[]>([]);
@@ -189,6 +256,50 @@
   }
 
   const checks = new StaleGuard();
+
+  function resetModsFireCheck(): void {
+    modsfireChecks.begin();
+    modsfireCheck = "idle";
+    modsfireCheckError = null;
+  }
+
+  async function openModsFireCheck(): Promise<void> {
+    if (modsfireCheckBusy) return;
+    const token = modsfireChecks.begin();
+    modsfireCheck = "opening";
+    modsfireCheckError = null;
+    try {
+      const focused = await focusSiteCheck("modsfire");
+      if (!modsfireChecks.isCurrent(token)) return;
+      if (focused) {
+        modsfireCheck = "retry";
+        return;
+      }
+      const passed = await updatesOpenCheck("modsfire");
+      if (!modsfireChecks.isCurrent(token)) return;
+      modsfireCheck = passed ? "passed" : "retry";
+    } catch (reason) {
+      if (!modsfireChecks.isCurrent(token)) return;
+      modsfireCheck = "retry";
+      modsfireCheckError = `Не удалось открыть проверку ModsFire: ${errorText(reason)}`;
+    }
+  }
+
+  async function confirmModsFireCheck(): Promise<void> {
+    if (modsfireCheckBusy) return;
+    const token = modsfireChecks.begin();
+    modsfireCheck = "confirming";
+    modsfireCheckError = null;
+    try {
+      const passed = await updatesConfirmCheck("modsfire");
+      if (!modsfireChecks.isCurrent(token)) return;
+      modsfireCheck = passed ? "passed" : "confirm_retry";
+    } catch (reason) {
+      if (!modsfireChecks.isCurrent(token)) return;
+      modsfireCheck = "retry";
+      modsfireCheckError = `Не удалось проверить доступ ModsFire: ${errorText(reason)}`;
+    }
+  }
 
   /** Докачался архив: в очередь на проверку. */
   function onReady(job: DownloadJob): void {
@@ -355,6 +466,7 @@
       return;
     }
     step = 1;
+    resetModsFireCheck();
     status = note ?? "Архив проверен — открываем следующий мод";
     detail = `Скачано ${collected.length} из ${batch.length}. Установка — одна, в конце.`;
     void downloadBatchGoto(next).catch((reason) => {
@@ -575,6 +687,7 @@
   /** «Прервать и закрыть»: загрузки обрываются, недокачанные файлы удаляются. */
   async function closeNow(): Promise<void> {
     if (installing) return;
+    resetModsFireCheck();
     closeAsk = null;
     const work = archive?.workDir;
     archive = null;
@@ -603,9 +716,12 @@
   onMount(() => {
     let disposed = false;
     const stops: (() => void)[] = [];
+    const snapshot = modsfireChecks.begin();
     void downloadPanelState()
       .then((value) => {
-        if (!disposed && value) context = value;
+        if (disposed || !value || !modsfireChecks.isCurrent(snapshot)) return;
+        context = value;
+        resetModsFireCheck();
       })
       .catch(() => {});
     // Раз в секунду: заметить, что загрузка встала, даже если событий больше нет.
@@ -643,6 +759,7 @@
       // проверяется для своего мода, а не для того, что сейчас на странице.
       if (disposed) return;
       context = value;
+      resetModsFireCheck();
       if (!busy) showPage();
     })
       .then((stop) => {
@@ -731,6 +848,7 @@
       .catch(() => {});
     return () => {
       disposed = true;
+      modsfireChecks.begin();
       for (const stop of stops) stop();
     };
   });
@@ -849,6 +967,38 @@
         <div>
           <b>{item.title}</b>
           <p>{item.text}</p>
+          {#if item.id === 1 && step === 1 && modsfireCheckApplies}
+            <div
+              class="file-check"
+              class:error={!!modsfireCheckError}
+              role="status"
+              aria-live="polite"
+            >
+              <b>{modsfireCheckText.title}</b>
+              <span>{modsfireCheckText.text}</span>
+              {#if modsfireCheckLabel}
+                <button
+                  type="button"
+                  disabled={modsfireCheckBusy}
+                  onclick={() =>
+                    void (modsfireCheck === "retry" || modsfireCheck === "confirm_retry"
+                      ? confirmModsFireCheck()
+                      : openModsFireCheck())}
+                >
+                  {modsfireCheckLabel}
+                </button>
+              {/if}
+              {#if modsfireCheck === "retry" || modsfireCheck === "confirm_retry"}
+                <button
+                  type="button"
+                  disabled={modsfireCheckBusy}
+                  onclick={() => void openModsFireCheck()}
+                >
+                  Открыть/показать окно проверки
+                </button>
+              {/if}
+            </div>
+          {/if}
         </div>
       </div>
     {/each}
@@ -881,7 +1031,11 @@
         <div class="steps-title">ЗАГРУЗКИ</div>
         {#each rows as row (row.job.path)}
           {@const view = row.job.state === "downloading" ? viewOf(row.job, tracked, now) : null}
-          <div class="job" class:failed={row.job.state === "failed"}>
+          <div
+            class="job"
+            class:failed={row.job.state === "failed"}
+            class:mismatch={row.job.identity === "mismatch"}
+          >
             <b>{jobName(row.job)}</b>
             {#if view}
               <div
@@ -898,6 +1052,15 @@
               <small class="mono">{view.line}</small>
             {:else}
               <small>{row.text}</small>
+            {/if}
+            {#if row.route}
+              <small class="origin mono">{row.route}</small>
+            {/if}
+            {#if row.identityText}
+              <small class="identity">Проверка: {row.identityText}</small>
+            {/if}
+            {#if row.warning}
+              <small class="warning">{row.warning}</small>
             {/if}
           </div>
         {/each}
@@ -1295,6 +1458,57 @@
     opacity: 0.55;
   }
 
+  .file-check {
+    display: grid;
+    gap: 4px;
+    margin-top: 10px;
+    padding: 9px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-control);
+    background: var(--surface-2);
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
+
+  .file-check b {
+    margin: 0;
+    color: var(--foreground);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .file-check span {
+    color: var(--muted-foreground);
+  }
+
+  .file-check button {
+    justify-self: start;
+    min-height: 30px;
+    margin-top: 2px;
+    padding: 0 10px;
+    border: 1px solid var(--accent-brand);
+    border-radius: 8px;
+    background: var(--accent-brand-soft);
+    color: var(--accent-brand-text);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .file-check button:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
+  .file-check.error {
+    border-color: var(--danger-soft);
+  }
+
+  .file-check.error b {
+    color: var(--danger);
+  }
+
   .status {
     display: grid;
     gap: 3px;
@@ -1410,6 +1624,28 @@
 
   .job.failed small {
     color: var(--danger);
+  }
+
+  .job.mismatch {
+    border-color: var(--warning-border);
+  }
+
+  .job .origin {
+    overflow-wrap: anywhere;
+    color: var(--faint-foreground);
+    font-size: 10.5px;
+    line-height: 1.4;
+  }
+
+  .job .identity {
+    color: var(--foreground);
+    font-size: 11px;
+  }
+
+  .job .warning,
+  .job.failed .warning {
+    color: var(--warning);
+    line-height: 1.4;
   }
 
   .ready-check-row {

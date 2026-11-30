@@ -341,6 +341,17 @@ mod platform {
         webview2_com::take_pwstr(raw)
     }
 
+    /// WebView2 отдаёт исходный URI операции; итогового ResultURI в этом API нет.
+    fn uri_of(operation: &ICoreWebView2DownloadOperation) -> Option<String> {
+        let mut raw = windows_core::PWSTR::null();
+        // SAFETY: строку выделяет WebView2, `take_pwstr` её освобождает.
+        unsafe {
+            operation.Uri(&mut raw).ok()?;
+        }
+        let uri = webview2_com::take_pwstr(raw);
+        (!uri.is_empty()).then_some(uri)
+    }
+
     fn in_progress(operation: &ICoreWebView2DownloadOperation) -> bool {
         let mut state = Default::default();
         // SAFETY: State пишет одно значение по переданному указателю.
@@ -380,6 +391,18 @@ mod platform {
                 }
             }
         });
+    }
+
+    fn fail_owned_site_downloads(app: &tauri::AppHandle, session_id: u64, nav_id: u64) {
+        for download in crate::commands::download_window::owned_site_downloads(nav_id, session_id) {
+            crate::commands::download_window::finished_failed(
+                app,
+                download.path,
+                session_id,
+                nav_id,
+                Some(download.job_id),
+            );
+        }
     }
 
     fn clear_site_operations(app: &tauri::AppHandle, label: &str) {
@@ -453,6 +476,15 @@ mod platform {
                                     Some(DownloadRegistration::Rejected) => return Ok(()),
                                     None => (file_of(&operation), None),
                                 };
+                                if let Some(actual_url) = uri_of(&operation) {
+                                    crate::commands::download_window::note_actual_url(
+                                        Path::new(&result_path),
+                                        &actual_url,
+                                        session_id,
+                                        nav_id,
+                                        job_id,
+                                    );
+                                }
                                 let meter = Arc::new(Mutex::new(ProgressMeter::new()));
                                 let terminal_path = result_path.clone();
                                 let state_app = app.clone();
@@ -463,6 +495,15 @@ mod platform {
                                             let Some(operation) = operation else {
                                                 return Ok(());
                                             };
+                                            if let Some(actual_url) = uri_of(&operation) {
+                                                crate::commands::download_window::note_actual_url(
+                                                    Path::new(&terminal_path),
+                                                    &actual_url,
+                                                    session_id,
+                                                    nav_id,
+                                                    job_id,
+                                                );
+                                            }
                                             let mut state = Default::default();
                                             // SAFETY: State и InterruptReason пишут значения по указателям.
                                             if operation.State(&mut state).is_err() {
@@ -659,6 +700,7 @@ mod platform {
             loop {
                 std::thread::sleep(Duration::from_secs(30));
                 if watchdog_app.get_webview(&watchdog_label).is_none() {
+                    fail_owned_site_downloads(&watchdog_app, session_id, nav_id);
                     clear_site_operations(&watchdog_app, &watchdog_label);
                     break;
                 }
@@ -730,6 +772,7 @@ mod platform {
                                     }
                                     crate::commands::download_window::cleanup_failed_download(
                                         Path::new(&entry.path),
+                                        entry.job_id,
                                     );
                                     return false;
                                 }
@@ -751,6 +794,7 @@ mod platform {
                                 ) {
                                     crate::commands::download_window::cleanup_failed_download(
                                         Path::new(&entry.path),
+                                        entry.job_id,
                                     );
                                     return false;
                                 }
@@ -760,6 +804,7 @@ mod platform {
                     });
                 });
                 if checked.is_err() {
+                    fail_owned_site_downloads(&watchdog_app, session_id, nav_id);
                     clear_site_operations(&watchdog_app, &watchdog_label);
                     break;
                 }
@@ -839,11 +884,13 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn watchdog_stops_when_the_site_is_gone() {
+    fn watchdog_fails_owned_downloads_before_clearing_a_gone_site() {
         let source = include_str!("download_progress.rs");
         let watchdog = source.split("// Сторож зависших").nth(1).unwrap();
-        assert!(watchdog.contains("get_webview"));
-        assert!(watchdog.contains("clear_site_operations"));
+        let missing = watchdog.find("get_webview").unwrap();
+        let fail = watchdog.find("fail_owned_site_downloads").unwrap();
+        let clear = watchdog.find("clear_site_operations").unwrap();
+        assert!(missing < fail && fail < clear);
         assert!(watchdog.contains("break"));
     }
 

@@ -64,6 +64,7 @@ describe("«Обновить» одинаково везде", () => {
       previewUrl: "p",
       role: null,
       modId: "car",
+      origin: null,
     });
   });
 

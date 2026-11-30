@@ -516,18 +516,29 @@
   }
 
   function hasPaid(listing: SearchListing): boolean {
-    return listing.offers.some((offer) => offer.kind === "paidLink");
+    return listing.price === "paid" || listing.offers.some((offer) => offer.kind === "paidLink");
   }
 
   function downloadOffer(listing: SearchListing) {
     return listing.offers.find((offer) => offer.kind !== "paidLink");
   }
 
+  function canDownload(listing: SearchListing): boolean {
+    // Платное объявление не скачиваем, даже если рядом осталась ссылка на зеркало.
+    return listing.price !== "paid" && (!hasPaid(listing) || downloadOffer(listing) !== undefined);
+  }
+
   function paidOffer(listing: SearchListing) {
     return listing.offers.find((offer) => offer.kind === "paidLink");
   }
 
+  function purchaseUrl(listing: SearchListing): string | null {
+    return paidOffer(listing)?.url ?? (listing.price === "paid" ? listing.url : null);
+  }
+
   async function downloadListing(card: SearchCard, listing: SearchListing): Promise<void> {
+    if (!canDownload(listing)) return;
+    const offer = downloadOffer(listing);
     try {
       await downloadOpen({
         modName: card.title,
@@ -536,10 +547,21 @@
         pageUrl: listing.url,
         previewUrl: null,
         role: card.kind,
+        origin: {
+          source: listing.source,
+          sourceId: listing.sourceId,
+          cardId: card.id,
+          pageUrl: listing.url,
+          offerUrl: offer?.url ?? null,
+          offerHost: offer?.host ?? null,
+          fileId: offer?.fileId ?? null,
+          expectedFileName: null,
+          expectedSizeBytes: listing.sizeBytes,
+        },
       });
     } catch {
-      // В браузере окна загрузки нет — открываем страницу как раньше.
-      await openLink(downloadOffer(listing)?.url ?? listing.url);
+      // В браузере окна загрузки нет — открываем страницу объявления, а не offer.url.
+      await openLink(listing.url);
     }
   }
 
@@ -1102,6 +1124,7 @@
             <h2>{card.title}</h2>
             <div class="listings">
               {#each card.listings as listing (listing.source + listing.sourceId)}
+                {@const buyUrl = purchaseUrl(listing)}
                 <div class="listing">
                   <div class="listing-main">
                     <span class="site-name"><SiteMark id={listing.source} size={14} />{sourceName(listing.source)}</span>
@@ -1123,29 +1146,21 @@
                     </span>
                   </div>
                   <div class="actions">
-                    {#if downloadOffer(listing)}
+                    {#if canDownload(listing)}
                       <button
                         class="action"
                         type="button"
-                        title={`Скачать на ${downloadOffer(listing)?.host}`}
+                        title={downloadOffer(listing) ? `Скачать на ${downloadOffer(listing)?.host}` : "Скачать со страницы"}
                         onclick={() => void downloadListing(card, listing)}
                       >
                         Скачать
                       </button>
-                    {:else if !hasPaid(listing)}
-                      <button
-                        class="action"
-                        type="button"
-                        onclick={() => void openLink(listing.url)}
-                      >
-                        Открыть
-                      </button>
                     {/if}
-                    {#if hasPaid(listing)}
+                    {#if buyUrl}
                       <button
                         class="action buy"
                         type="button"
-                        onclick={() => void openLink(paidOffer(listing)!.url)}
+                        onclick={() => void openLink(buyUrl)}
                       >
                         Купить у автора
                       </button>

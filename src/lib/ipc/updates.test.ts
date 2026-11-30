@@ -1,5 +1,29 @@
-import { describe, expect, it } from "vitest";
-import { updatesDismiss, updatesRestore, updatesSnapshot } from "./updates";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import {
+  CHECK_SITES,
+  checkSiteOf,
+  updatesConfirmCheck,
+  updatesDismiss,
+  updatesOpenCheck,
+  updatesRestore,
+  updatesSnapshot,
+} from "./updates";
+
+vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@tauri-apps/api/core")>()),
+  isTauri: vi.fn(() => false),
+  invoke: vi.fn(),
+}));
+
+beforeEach(() => {
+  vi.mocked(isTauri).mockReturnValue(false);
+  vi.mocked(invoke).mockReset();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe("заглушка обновлений без Tauri", () => {
   it("скрыть и вернуть обновление, не теряя сайты и время проверки", async () => {
@@ -23,6 +47,57 @@ describe("заглушка обновлений без Tauri", () => {
     const two = await updatesSnapshot();
     expect(two.findings[0].modName).not.toBe("испорчено");
     expect(two.sites?.length).toBeGreaterThan(0);
+  });
+});
+
+describe("ручная проверка ModsFire", () => {
+  it("знает ModsFire и определяет его по адресу файлообменника", () => {
+    expect(CHECK_SITES.modsfire).toBe("ModsFire");
+    expect(checkSiteOf("https://modsfire.com/file/abc")).toBe("modsfire");
+    expect(checkSiteOf("https://download.modsfire.com/file/abc")).toBe("modsfire");
+  });
+
+  it("в браузере open и confirm возвращают результат без Tauri", async () => {
+    vi.useFakeTimers();
+    const opening = updatesOpenCheck("modsfire");
+    await vi.advanceTimersByTimeAsync(900);
+    await expect(opening).resolves.toBe(true);
+    await expect(updatesConfirmCheck("modsfire")).resolves.toBe(true);
+    await expect(updatesConfirmCheck("unknown")).rejects.toThrow(
+      "Этот сайт не просит проверку.",
+    );
+  });
+
+  it.each(["toString", "__proto__"])(
+    "browser mock не принимает inherited key %s за сайт",
+    async (source) => {
+      await expect(updatesConfirmCheck(source)).rejects.toThrow(
+        "Этот сайт не просит проверку.",
+      );
+      vi.useFakeTimers();
+      const opening = updatesOpenCheck(source);
+      const rejected = expect(opening).rejects.toThrow("Этот сайт не просит проверку.");
+      await vi.advanceTimersByTimeAsync(900);
+      await rejected;
+    },
+  );
+
+  it("browser mock приводит source к lower-case, как Rust check_site", async () => {
+    await expect(updatesConfirmCheck("MoDsFiRe")).resolves.toBe(true);
+    vi.useFakeTimers();
+    const opening = updatesOpenCheck("MODSFIRE");
+    await vi.advanceTimersByTimeAsync(900);
+    await expect(opening).resolves.toBe(true);
+  });
+
+  it("в приложении open и confirm вызывают отдельные Tauri-команды", async () => {
+    vi.mocked(isTauri).mockReturnValue(true);
+    vi.mocked(invoke).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+
+    await expect(updatesOpenCheck("modsfire")).resolves.toBe(false);
+    await expect(updatesConfirmCheck("modsfire")).resolves.toBe(true);
+    expect(invoke).toHaveBeenNthCalledWith(1, "updates_open_check", { source: "modsfire" });
+    expect(invoke).toHaveBeenNthCalledWith(2, "updates_confirm_check", { source: "modsfire" });
   });
 });
 
