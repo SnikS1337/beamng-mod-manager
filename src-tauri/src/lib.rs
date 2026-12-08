@@ -19,6 +19,7 @@ use bmm_domain::clock::system_clock;
 use bmm_domain::library::{JsonLibraryStore, LibraryStore};
 use bmm_domain::matches::{MatchDecisionStore, MatchDecisions};
 use bmm_domain::paths::AppPaths;
+use bmm_domain::preferences::PreferenceStore;
 use bmm_domain::settings_store::SettingsStore;
 use bmm_packs::cache::PreviewCache;
 use bmm_sources::net::{
@@ -140,6 +141,7 @@ pub fn run() {
         Some(paths.matches()),
         system_clock(),
     ));
+    let preferences = Arc::new(PreferenceStore::new(Some(paths.ranking())));
     let settings_store = SettingsStore::with_system_clock(paths.settings());
     let settings_snapshot = settings_store.load().settings;
     let library = Arc::new(JsonLibraryStore::new(paths.library(), system_clock()));
@@ -195,7 +197,8 @@ pub fn run() {
             SearchOptions::default(),
             Some(decisions),
         )
-        .with_notes(fetcher.notes()),
+        .with_notes(fetcher.notes())
+        .with_preferences(preferences.clone()),
     );
     let enabled_sources = Arc::new(Mutex::new(HashSet::new()));
     let factory_sources = source_list.clone();
@@ -252,6 +255,7 @@ pub fn run() {
         fetcher,
         service: search_service,
         matches,
+        preferences,
         previews,
         sources: source_list.clone(),
     }));
@@ -287,6 +291,7 @@ pub fn run() {
             }))
         });
 
+    commands::download_window::restore_queue(&paths.download_queue());
     let state = Arc::new(AppState {
         settings: settings_store,
         library: Arc::clone(&library),
@@ -392,6 +397,10 @@ pub fn run() {
             commands::search::search_browse,
             commands::search::search_retry_source,
             commands::search::search_decide,
+            commands::search::search_prefer,
+            commands::search::search_learning,
+            commands::search::search_learning_set,
+            commands::search::search_learning_reset,
             commands::search::search_preview,
             commands::search::image_cache_info,
             commands::search::image_cache_clear,
@@ -427,6 +436,7 @@ pub fn run() {
             commands::download_window::download_ready,
             commands::download_window::download_close,
             commands::download_window::download_jobs,
+            commands::download_window::download_ack,
             commands::download_window::download_cancel_all,
             commands::download_window::download_focus,
             commands::updates::updates_open_check,

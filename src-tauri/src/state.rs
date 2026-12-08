@@ -48,6 +48,8 @@ pub struct SearchRuntime {
     pub fetcher: Arc<PoliteFetcher>,
     pub service: Arc<SearchService>,
     pub matches: Arc<MatchDecisionStore>,
+    /// Локальные выборы сайтов: подсказка ранжированию.
+    pub preferences: Arc<bmm_domain::preferences::PreferenceStore>,
     pub previews: Arc<RemoteImageCache>,
     pub sources: Arc<Vec<Arc<dyn ModSource>>>,
 }

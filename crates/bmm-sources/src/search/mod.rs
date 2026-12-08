@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use bmm_domain::matches::{ManualMatch, MatchDecisions};
 use bmm_domain::matching::{DuplicateMatcher, MatchVerdict};
 use bmm_domain::models::{Listing, PriceStatus};
+use bmm_domain::preferences::RankingPreferences;
 use bmm_domain::text::{ModKind, TitleNormalizer, TitleParser};
 use bmm_domain::versioning::{VersionComparer, VersionOrder};
 
@@ -111,6 +112,7 @@ pub struct SearchService {
     notes: Option<NoteFn>,
     options: SearchOptions,
     decisions: Option<Arc<dyn MatchDecisions + Send + Sync>>,
+    preferences: Option<Arc<dyn RankingPreferences + Send + Sync>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,7 +191,17 @@ impl SearchService {
             notes: None,
             options,
             decisions,
+            preferences: None,
         }
+    }
+
+    /// Локальная подсказка «какой сайт человек выбирал для такого запроса».
+    pub fn with_preferences(
+        mut self,
+        preferences: Arc<dyn RankingPreferences + Send + Sync>,
+    ) -> Self {
+        self.preferences = Some(preferences);
+        self
     }
 
     /// Чем подписать сайт, который сейчас на паузе после сбоев: вместо «сайт
@@ -675,6 +687,17 @@ impl SearchService {
             });
         }
         if order == GroupOrder::Relevance {
+            let preferred = self
+                .preferences
+                .as_ref()
+                .and_then(|preferences| preferences.preferred_source(query));
+            let has_preferred = |card: &ModCard| {
+                preferred.as_ref().is_some_and(|source| {
+                    card.listings
+                        .iter()
+                        .any(|listing| listing.source.eq_ignore_ascii_case(source))
+                })
+            };
             cards.sort_by(|left, right| {
                 right
                     .relevance
@@ -683,6 +706,9 @@ impl SearchService {
                     // Cluster bonus — только tie-breaker: он не вытесняет более
                     // точное совпадение исходного запроса.
                     .then_with(|| right.listings.len().cmp(&left.listings.len()))
+                    // Выбор человека — самый последний tie-breaker: он не спорит
+                    // ни с релевантностью, ни с числом сайтов на карточке.
+                    .then_with(|| has_preferred(right).cmp(&has_preferred(left)))
                     .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
             });
         }
@@ -1105,6 +1131,8 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use url::Url;
+
+    use bmm_domain::preferences::PreferenceStore;
 
     use crate::sources::{ModSource, SourceError};
 
@@ -1908,6 +1936,91 @@ mod tests {
             None,
         );
         assert_eq!(response.cards[0].title, "Civic");
+    }
+
+    struct FixedPreferences(Option<&'static str>);
+
+    impl RankingPreferences for FixedPreferences {
+        fn preferred_source(&self, _query: &str) -> Option<String> {
+            self.0.map(str::to_string)
+        }
+    }
+
+    /// Все пары — «разные», чтобы одинаковые названия не слились и можно было
+    /// проверить именно порядок карточек.
+    struct NeverSame;
+
+    impl MatchDecisions for NeverSame {
+        fn get(&self, _a: &Listing, _b: &Listing) -> Option<ManualMatch> {
+            Some(ManualMatch::Different)
+        }
+    }
+
+    fn cards_with(preferences: Option<Arc<dyn RankingPreferences + Send + Sync>>) -> Vec<ModCard> {
+        let service = SearchService::new(
+            Vec::new(),
+            Arc::new(|_| SourceStatus::Ok),
+            SearchOptions::default(),
+            Some(Arc::new(NeverSame)),
+        );
+        let service = match preferences {
+            Some(preferences) => service.with_preferences(preferences),
+            None => service,
+        };
+        let a = listing("modland", "a", "BMW M5", None);
+        let b = listing("stmods", "b", "BMW M5", None);
+        service.group(&[a, b], "bmw m5")
+    }
+
+    #[test]
+    fn preference_breaks_only_an_exact_tie() {
+        let cards = cards_with(None);
+        assert_eq!(cards[0].listings[0].source, "modland", "порядок входа");
+
+        let cards = cards_with(Some(Arc::new(FixedPreferences(Some("stmods")))));
+        assert_eq!(
+            cards[0].listings[0].source, "stmods",
+            "при равной релевантности выбранный сайт выше"
+        );
+    }
+
+    #[test]
+    fn preference_does_not_outrank_better_relevance() {
+        let service = SearchService::new(
+            Vec::new(),
+            Arc::new(|_| SourceStatus::Ok),
+            SearchOptions::default(),
+            Some(Arc::new(NeverSame)),
+        )
+        .with_preferences(Arc::new(FixedPreferences(Some("modland"))));
+        let weak = listing("modland", "weak", "BMW M5 CS", None);
+        let exact = listing("stmods", "exact", "BMW M5", None);
+        let cards = service.group(&[weak, exact], "bmw m5");
+        assert_eq!(
+            cards[0].listings[0].source, "stmods",
+            "точное совпадение остаётся выше выбранного сайта"
+        );
+    }
+
+    #[test]
+    fn one_local_choice_does_not_change_order() {
+        let store = PreferenceStore::new(None);
+        store.record("bmw m5", "stmods").unwrap();
+        let cards = cards_with(Some(Arc::new(store)));
+        assert_eq!(
+            cards[0].listings[0].source, "modland",
+            "одного клика мало для подсказки"
+        );
+    }
+
+    #[test]
+    fn two_local_choices_move_the_chosen_site_up() {
+        let store = PreferenceStore::new(None);
+        for _ in 0..2 {
+            store.record("bmw m5", "stmods").unwrap();
+        }
+        let cards = cards_with(Some(Arc::new(store)));
+        assert_eq!(cards[0].listings[0].source, "stmods");
     }
 
     #[test]

@@ -252,7 +252,8 @@ pub async fn search_start(
         options,
         Some(decisions),
     )
-    .with_notes(notes);
+    .with_notes(notes)
+    .with_preferences(runtime.preferences.clone());
     let installed = Arc::new(InstalledIndex::build(&state));
     // Новый текстовый поиск закрывает раздел: старые страницы больше не нужны.
     *crate::state::lock(&state.browse) = None;
@@ -332,7 +333,8 @@ pub async fn search_browse(
         runtime.service.options().clone(),
         Some(runtime.matches.clone()),
     )
-    .with_notes(runtime.fetcher.notes());
+    .with_notes(runtime.fetcher.notes())
+    .with_preferences(runtime.preferences.clone());
     let installed = InstalledIndex::build(&state);
     let from_page = from_page.max(1);
     if from_page > 1 {
@@ -462,7 +464,8 @@ pub async fn search_retry_source(
         runtime.service.options().clone(),
         Some(runtime.matches.clone()),
     )
-    .with_notes(runtime.fetcher.notes());
+    .with_notes(runtime.fetcher.notes())
+    .with_preferences(runtime.preferences.clone());
     let installed = InstalledIndex::build(&state);
     let cancel = Arc::new(AtomicBool::new(false));
     let operation = claim_search_slot(&state.search_cancel, request_id, cancel.clone());
@@ -768,6 +771,102 @@ pub async fn image_cache_clear(
     })
     .await
     .map_err(|error| AppError::new("task", error.to_string()))
+}
+
+/// Локальное обучение ранжированию: включено ли и сколько запомнено.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename = "SearchLearning")]
+pub struct SearchLearningDto {
+    pub enabled: bool,
+    /// Сколько запросов запомнено.
+    pub queries: usize,
+    /// Сколько выборов всего записано.
+    pub choices: u32,
+}
+
+fn learning(runtime: &SearchRuntime) -> SearchLearningDto {
+    let entries = runtime.preferences.entries();
+    SearchLearningDto {
+        enabled: runtime.preferences.is_enabled(),
+        queries: runtime.preferences.queries(),
+        choices: entries.iter().map(|entry| entry.choices).sum(),
+    }
+}
+
+#[tauri::command]
+pub async fn search_learning(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<SearchLearningDto, AppError> {
+    let runtime = state
+        .search
+        .clone()
+        .ok_or_else(|| AppError::new("search", "Поиск недоступен."))?;
+    tauri::async_runtime::spawn_blocking(move || learning(&runtime))
+        .await
+        .map_err(|error| AppError::new("task", error.to_string()))
+}
+
+/// Включить или выключить обучение. Выключенное не записывает новые выборы.
+#[tauri::command]
+pub async fn search_learning_set(
+    state: tauri::State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<SearchLearningDto, AppError> {
+    let runtime = state
+        .search
+        .clone()
+        .ok_or_else(|| AppError::new("search", "Поиск недоступен."))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime
+            .preferences
+            .set_enabled(enabled)
+            .map_err(|error| AppError::new("ranking", error.to_string()))?;
+        Ok(learning(&runtime))
+    })
+    .await
+    .map_err(|error| AppError::new("task", error.to_string()))?
+}
+
+/// Забыть все локальные выборы: порядок снова только по релевантности.
+#[tauri::command]
+pub async fn search_learning_reset(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<SearchLearningDto, AppError> {
+    let runtime = state
+        .search
+        .clone()
+        .ok_or_else(|| AppError::new("search", "Поиск недоступен."))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime
+            .preferences
+            .reset()
+            .map_err(|error| AppError::new("ranking", error.to_string()))?;
+        Ok(learning(&runtime))
+    })
+    .await
+    .map_err(|error| AppError::new("task", error.to_string()))?
+}
+
+/// Человек скачал мод из выдачи: запомнить сайт для этого запроса.
+#[tauri::command]
+pub async fn search_prefer(
+    state: tauri::State<'_, Arc<AppState>>,
+    query: String,
+    source: String,
+) -> Result<(), AppError> {
+    let runtime = state
+        .search
+        .clone()
+        .ok_or_else(|| AppError::new("search", "Поиск недоступен."))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime
+            .preferences
+            .record(&query, &source)
+            .map_err(|error| AppError::new("ranking", error.to_string()))
+    })
+    .await
+    .map_err(|error| AppError::new("task", error.to_string()))?
 }
 
 /// Адрес скачанной картинки выдачи в кеше программы.

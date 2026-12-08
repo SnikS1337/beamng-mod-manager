@@ -6,6 +6,7 @@ import { StaleGuard } from "#lib/features/download/staleGuard.js";
 import DownloadPage from "./+page.svelte";
 
 const ipc = vi.hoisted(() => ({
+  downloadAck: vi.fn(),
   downloadBatch: vi.fn(),
   downloadBatchGoto: vi.fn(),
   downloadClose: vi.fn(),
@@ -13,6 +14,7 @@ const ipc = vi.hoisted(() => ({
   downloadPanelState: vi.fn(),
   downloadReady: vi.fn(),
   incomingInspect: vi.fn(),
+  incomingInstall: vi.fn(),
   listenDownloadBatch: vi.fn(),
   listenDownloadBatchAdded: vi.fn(),
   listenDownloadCloseAsked: vi.fn(),
@@ -39,6 +41,7 @@ vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(async () => {}) }))
 vi.mock("#lib/ipc/incoming.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("#lib/ipc/incoming.js")>()),
   incomingInspect: ipc.incomingInspect,
+  incomingInstall: ipc.incomingInstall,
 }));
 vi.mock("#lib/ipc/updates.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("#lib/ipc/updates.js")>()),
@@ -129,9 +132,11 @@ beforeEach(() => {
   ipc.downloadJobs.mockResolvedValue([mismatch]);
   ipc.downloadReady.mockResolvedValue([]);
   ipc.downloadBatch.mockResolvedValue([]);
+  ipc.downloadAck.mockResolvedValue(undefined);
   ipc.downloadClose.mockResolvedValue(undefined);
   ipc.downloadBatchGoto.mockResolvedValue(undefined);
   ipc.incomingInspect.mockResolvedValue([]);
+  ipc.incomingInstall.mockResolvedValue([]);
   ipc.updatesOpenCheck.mockResolvedValue(true);
   ipc.updatesConfirmCheck.mockResolvedValue(true);
   ipc.focusSiteCheck.mockResolvedValue(false);
@@ -499,8 +504,133 @@ describe("панель происхождения загрузки", () => {
       expect(target.textContent).toContain("Проверка: Не совпадает");
       expect(target.textContent).toContain("Запрос пошёл на другой хост");
     });
-    finishInspect([{ source: done.path, workDir: "C:/work", problem: null, items: [] }]);
+    finishInspect([
+      { source: done.path, workDir: "C:/work", problem: null, items: [], validation: null },
+    ]);
     await tick();
+  });
+
+  it("показывает advisory card validation и не блокирует установку", async () => {
+    const done = { ...mismatch, state: "done" as const };
+    ipc.downloadJobs.mockResolvedValue([done]);
+    ipc.incomingInspect.mockResolvedValue([
+      {
+        source: done.path,
+        workDir: "C:/work",
+        problem: null,
+        validation: {
+          status: "mismatch",
+          reasons: ["Название и содержимое не совпадают с выбранной карточкой."],
+          observedTitles: ["Toyota Sienna"],
+        },
+        items: [
+          {
+            zipPath: "C:/work/sienna.zip",
+            fileName: "sienna.zip",
+            size: 100,
+            title: "Toyota Sienna",
+            kind: "new",
+            replaces: null,
+            replacesEnabled: true,
+            replacesSubFolder: null,
+            locked: false,
+            repacked: false,
+            blocked: false,
+            warnings: false,
+            findings: [],
+            similarTo: null,
+          },
+        ],
+      },
+    ]);
+    mountPage();
+    await tick();
+    await vi.waitFor(() => expect(ipc.listenDownloadReady).toHaveBeenCalled());
+    const ready = ipc.listenDownloadReady.mock.calls[0][0] as (job: typeof done) => void;
+
+    ready(done);
+    await tick();
+
+    await vi.waitFor(() => {
+      expect(target.textContent).toContain("Возможно, это не тот мод");
+      expect(target.textContent).toContain("Toyota Sienna");
+    });
+    expect(ipc.incomingInspect).toHaveBeenCalledWith([done.path], {
+      title: "BMW M8",
+      fileName: null,
+      sizeBytes: 1234,
+    });
+    expect(button("Установить").disabled).toBe(false);
+  });
+
+  const installableArchive = (path: string) => ({
+    source: path,
+    workDir: "C:/work",
+    problem: null,
+    validation: null,
+    items: [
+      {
+        zipPath: "C:/work/sienna.zip",
+        fileName: "sienna.zip",
+        size: 100,
+        title: "Toyota Sienna",
+        kind: "new" as const,
+        replaces: null,
+        replacesEnabled: true,
+        replacesSubFolder: null,
+        locked: false,
+        repacked: false,
+        blocked: false,
+        warnings: false,
+        findings: [],
+        similarTo: null,
+      },
+    ],
+  });
+
+  it("после установки убирает архив из очереди", async () => {
+    const done = { ...mismatch, state: "done" as const };
+    ipc.downloadJobs.mockResolvedValue([done]);
+    ipc.incomingInspect.mockResolvedValue([installableArchive(done.path)]);
+    ipc.incomingInstall.mockResolvedValue([
+      {
+        success: true,
+        message: null,
+        warning: null,
+        fileName: "sienna.zip",
+        replaces: null,
+        backupId: null,
+        wasDisabled: false,
+        sameName: false,
+        installedToken: "token",
+      },
+    ]);
+    mountPage();
+    await tick();
+    await vi.waitFor(() => expect(ipc.listenDownloadReady).toHaveBeenCalled());
+    const ready = ipc.listenDownloadReady.mock.calls[0][0] as (job: typeof done) => void;
+
+    ready(done);
+    await vi.waitFor(() => expect(button("Установить")).toBeTruthy());
+    button("Установить").click();
+
+    await vi.waitFor(() => expect(ipc.downloadAck).toHaveBeenCalledWith(done.path));
+  });
+
+  it("после явной отмены убирает архив из очереди", async () => {
+    const done = { ...mismatch, state: "done" as const };
+    ipc.downloadJobs.mockResolvedValue([done]);
+    ipc.incomingInspect.mockResolvedValue([installableArchive(done.path)]);
+    mountPage();
+    await tick();
+    await vi.waitFor(() => expect(ipc.listenDownloadReady).toHaveBeenCalled());
+    const ready = ipc.listenDownloadReady.mock.calls[0][0] as (job: typeof done) => void;
+
+    ready(done);
+    await vi.waitFor(() => expect(button("Отмена")).toBeTruthy());
+    button("Отмена").click();
+
+    await vi.waitFor(() => expect(ipc.downloadAck).toHaveBeenCalledWith(done.path));
   });
 
   it("update без origin не показывает route и identity", async () => {

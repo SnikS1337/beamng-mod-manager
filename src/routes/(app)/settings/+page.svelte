@@ -1,7 +1,15 @@
 <script lang="ts">
   import SiteMark from "#lib/shell/SiteMark.svelte";
   import { themeWave } from "#lib/shell/themeWave.js";
-  import { imageCacheClear, imageCacheInfo, type ImageCache } from "#lib/ipc/search.js";
+  import {
+    imageCacheClear,
+    imageCacheInfo,
+    searchLearning,
+    searchLearningReset,
+    searchLearningSet,
+    type ImageCache,
+    type SearchLearning,
+  } from "#lib/ipc/search.js";
   import { clearPreviewMemory } from "#lib/features/search/previewCache.js";
   import { releaseNoteItems } from "#lib/shell/appUpdateNotice.js";
   import { errorText } from "#lib/shell/errorText.js";
@@ -563,6 +571,42 @@
       toasts.show(errorText(reason));
     } finally {
       clearingImages = false;
+    }
+  }
+
+  /** Локальное обучение порядку выдачи: включено ли и сколько запомнено. */
+  let learning = $state<SearchLearning | null>(null);
+  let learningBusy = $state(false);
+
+  $effect(() => {
+    if (activeSection !== "sites" || learning) return;
+    void searchLearning()
+      .then((value) => (learning = value))
+      .catch(() => {});
+  });
+
+  async function setLearning(enabled: boolean) {
+    if (!learning) return;
+    const previous = learning;
+    // Переключатель отвечает сразу, а при ошибке записи возвращается назад.
+    learning = { ...learning, enabled };
+    try {
+      learning = await searchLearningSet(enabled);
+    } catch (reason) {
+      learning = previous;
+      toasts.show(errorText(reason));
+    }
+  }
+
+  async function resetLearning() {
+    learningBusy = true;
+    try {
+      learning = await searchLearningReset();
+      toasts.show("Запомненные сайты забыты");
+    } catch (reason) {
+      toasts.show(errorText(reason));
+    } finally {
+      learningBusy = false;
     }
   }
 
@@ -1170,6 +1214,48 @@
           {clearingImages ? "Очищаем…" : "Очистить"}
         </button>
       </div>
+
+      <div class="row">
+        <div class="row-text">
+          <span class="label">Порядок по моим загрузкам</span>
+          <small>
+            {#if learning?.enabled}
+              Запоминает, с какого сайта вы скачиваете мод, и при равной релевантности
+              поднимает его в выдаче. Скачивание и установка от этого не зависят.
+            {:else if learning}
+              Выключено: порядок выдачи зависит только от релевантности.
+            {:else}
+              Подсказка порядка выдачи по вашим загрузкам.
+            {/if}
+          </small>
+        </div>
+        <Switch
+          size="lg"
+          checked={learning?.enabled ?? false}
+          disabled={!learning}
+          onCheckedChange={(value) => void setLearning(value)}
+          aria-label="Запоминать порядок по моим загрузкам"
+        />
+      </div>
+      {#if learning && learning.queries > 0}
+        <div class="row">
+          <div class="row-text">
+            <span class="label">Запомнено</span>
+            <small>
+              Запросов: {learning.queries} · выборов: {learning.choices}. «Забыть» вернёт
+              порядок по релевантности.
+            </small>
+          </div>
+          <button
+            class="btn-glass"
+            type="button"
+            disabled={learningBusy}
+            onclick={() => void resetLearning()}
+          >
+            {learningBusy ? "Забываем…" : "Забыть"}
+          </button>
+        </div>
+      {/if}
     </section>
         {/if}
         {#if activeSection === "program"}

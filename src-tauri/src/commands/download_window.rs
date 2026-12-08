@@ -85,6 +85,8 @@ static BATCH: Mutex<Vec<DownloadRequest>> = Mutex::new(Vec::new());
 /// Загрузки окна: их бывает несколько сразу — человек может открыть следующий мод,
 /// пока качается прошлый. У каждой свой мод, свой ход и свой итог.
 static JOBS: LazyLock<Mutex<Jobs>> = LazyLock::new(|| Mutex::new(Jobs::default()));
+/// Очередь готовых архивов между запусками. `None` — очередь не подключена (тесты).
+static QUEUE_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -104,16 +106,19 @@ pub enum DownloadIdentity {
 }
 
 /// Загрузка окна: файл, мод, ради которого она началась, и чем кончилась.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadJob {
     pub path: String,
     pub file_name: String,
+    #[serde(default)]
     pub request: Option<DownloadRequest>,
     /// Исходный адрес запроса загрузки. WebView2 и Tauri не сообщают final response URL.
+    #[serde(default)]
     pub actual_url: Option<String>,
     pub identity: DownloadIdentity,
     pub state: DownloadJobState,
+    #[serde(default)]
     pub error: Option<String>,
     pub id: u64,
 }
@@ -441,6 +446,99 @@ fn jobs() -> std::sync::MutexGuard<'static, Jobs> {
     JOBS.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+fn queue_file() -> Option<PathBuf> {
+    QUEUE_FILE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+/// Готовые архивы, которые ещё ждут установки: только их храним между запусками.
+fn pending_done(jobs: &Jobs) -> Vec<DownloadJob> {
+    jobs.items
+        .iter()
+        .filter(|job| job.state == DownloadJobState::Done && is_archive_name(Path::new(&job.path)))
+        .cloned()
+        .collect()
+}
+
+/// Записать очередь. Ошибка записи не должна мешать скачиванию и установке.
+fn write_done(path: &Path, jobs: &[DownloadJob]) {
+    let Ok(json) = serde_json::to_string_pretty(jobs) else {
+        return;
+    };
+    let _ = bmm_domain::atomic::write_atomic(path, json.as_bytes());
+}
+
+/// Прочитать очередь прошлого запуска: целые архивы, которые ещё лежат на месте.
+fn read_done(path: &Path) -> Vec<DownloadJob> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(saved) = serde_json::from_str::<Vec<DownloadJob>>(&text) else {
+        return Vec::new();
+    };
+    restorable(saved, |path| path.is_file())
+}
+
+/// Оставить только то, что можно установить: готовый архив, который ещё существует.
+fn restorable(saved: Vec<DownloadJob>, exists: impl Fn(&Path) -> bool) -> Vec<DownloadJob> {
+    let mut seen = HashSet::new();
+    let mut jobs: Vec<DownloadJob> = saved
+        .into_iter()
+        .filter(|job| {
+            job.state == DownloadJobState::Done
+                && is_archive_name(Path::new(&job.path))
+                && exists(Path::new(&job.path))
+                && seen.insert(path_key(Path::new(&job.path)))
+        })
+        .collect();
+    jobs.truncate(JOBS_KEEP);
+    jobs
+}
+
+fn persist_done() {
+    let Some(path) = queue_file() else {
+        return;
+    };
+    write_done(&path, &pending_done(&jobs()));
+}
+
+/// Вернуть готовые архивы прошлого запуска и запомнить, куда писать очередь.
+pub(crate) fn restore_queue(path: &Path) {
+    *QUEUE_FILE.lock().unwrap_or_else(|error| error.into_inner()) = Some(path.to_path_buf());
+    merge_restored(&mut jobs(), read_done(path));
+}
+
+/// Добавить восстановленные архивы к текущим. Id выдаём заново: прошлый счётчик
+/// начинается с нуля и не должен совпасть с новой загрузкой.
+fn merge_restored(jobs: &mut Jobs, restored: Vec<DownloadJob>) {
+    for mut job in restored {
+        if jobs.items.len() >= JOBS_KEEP {
+            break;
+        }
+        job.id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
+        job.error = None;
+        jobs.items.push(job);
+    }
+}
+
+fn ack_done(jobs: &mut Jobs, path: &Path) -> bool {
+    let key = path_key(path);
+    let before = jobs.items.len();
+    jobs.items.retain(|job| {
+        !(job.state == DownloadJobState::Done && path_key(Path::new(&job.path)) == key)
+    });
+    before != jobs.items.len()
+}
+
+/// Сессия окна закрыта: незаконченные загрузки забываем, готовые архивы оставляем —
+/// их можно установить в следующий раз.
+fn keep_done_archives(jobs: &mut Jobs) {
+    jobs.items
+        .retain(|job| job.state == DownloadJobState::Done && is_archive_name(Path::new(&job.path)));
+}
+
 /// Исходный адрес запроса из события: меняет только принадлежащую этой попытке загрузку.
 /// Без известного `job_id` владельца по одному path/session/nav не угадываем.
 pub(crate) fn note_actual_url(
@@ -581,6 +679,19 @@ pub fn download_jobs() -> Vec<DownloadJob> {
     jobs().snapshot()
 }
 
+/// Архив установлен или человек от него отказался: убрать из очереди между запусками.
+#[tauri::command]
+pub fn download_ack(app: AppHandle, path: String) {
+    let removed = {
+        let mut current = jobs();
+        ack_done(&mut current, Path::new(&path))
+    };
+    if removed {
+        persist_done();
+        emit_jobs(&app);
+    }
+}
+
 struct SessionGuard {
     id: u64,
     window_exists: bool,
@@ -659,7 +770,7 @@ fn clear_session_locked(
     }
     SESSION_ID.fetch_add(1, Ordering::Relaxed);
     *CONTEXT.lock().unwrap_or_else(|error| error.into_inner()) = None;
-    *jobs() = Jobs::default();
+    keep_done_archives(&mut jobs());
     DOWNLOAD_SESSIONS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -1872,6 +1983,12 @@ fn finish_owned_locked(
         .unwrap_or_else(|error| error.into_inner())
         .remove(&path_key(path));
     forget_site_download(nav_id, path, expected_job_id);
+    if job
+        .as_ref()
+        .is_some_and(|job| job.state == DownloadJobState::Done)
+    {
+        persist_done();
+    }
     job
 }
 
@@ -4801,6 +4918,172 @@ mod tests {
         }
         assert!(jobs.snapshot().len() <= JOBS_KEEP);
         assert_eq!(jobs.downloading(), vec![running]);
+    }
+
+    fn saved_job(path: &str, state: DownloadJobState) -> DownloadJob {
+        DownloadJob {
+            path: path.to_string(),
+            file_name: Path::new(path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            request: None,
+            actual_url: None,
+            identity: DownloadIdentity::Unverified,
+            state,
+            error: None,
+            id: 1,
+        }
+    }
+
+    #[test]
+    fn queue_keeps_only_done_archives() {
+        let mut jobs = Jobs::default();
+        let done_zip = PathBuf::from("C:/Downloads/ready.zip");
+        let done_png = PathBuf::from("C:/Downloads/preview.png");
+        let failed_zip = PathBuf::from("C:/Downloads/broken.zip");
+        let running_zip = PathBuf::from("C:/Downloads/running.zip");
+
+        for path in [&done_zip, &done_png, &failed_zip, &running_zip] {
+            jobs.start(path, None, None);
+        }
+        jobs.finish(&done_zip, Ok(())).unwrap();
+        jobs.finish(&done_png, Ok(())).unwrap();
+        jobs.finish(&failed_zip, Err("нет файла".into())).unwrap();
+
+        let queued = pending_done(&jobs);
+        assert_eq!(queued.len(), 1, "только готовый архив ждёт установки");
+        assert_eq!(queued[0].path, done_zip.display().to_string());
+    }
+
+    #[test]
+    fn queue_survives_a_write_and_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("mod.zip");
+        std::fs::write(&archive, b"zip").unwrap();
+        let file = temp.path().join("download-queue.json");
+        let saved = vec![saved_job(
+            &archive.display().to_string(),
+            DownloadJobState::Done,
+        )];
+
+        write_done(&file, &saved);
+        let restored = read_done(&file);
+
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].path, archive.display().to_string());
+        assert_eq!(restored[0].state, DownloadJobState::Done);
+    }
+
+    #[test]
+    fn corrupt_queue_is_ignored() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("download-queue.json");
+        std::fs::write(&file, b"{not json").unwrap();
+        assert!(read_done(&file).is_empty(), "битый файл не ломает запуск");
+    }
+
+    #[test]
+    fn missing_queue_file_is_ignored() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(read_done(&temp.path().join("absent.json")).is_empty());
+    }
+
+    #[test]
+    fn queue_drops_missing_foreign_and_unfinished_entries() {
+        let saved = vec![
+            saved_job("C:/Downloads/ready.zip", DownloadJobState::Done),
+            saved_job("C:/Downloads/gone.zip", DownloadJobState::Done),
+            saved_job("C:/Downloads/picture.png", DownloadJobState::Done),
+            saved_job("C:/Downloads/failed.zip", DownloadJobState::Failed),
+            saved_job("C:/Downloads/again.zip", DownloadJobState::Done),
+            saved_job("C:/Downloads/again.zip", DownloadJobState::Done),
+        ];
+        let kept = restorable(saved, |path| {
+            !path.file_name().is_some_and(|name| name == "gone.zip")
+        });
+        assert_eq!(kept.len(), 2, "ready.zip и один again.zip");
+        assert_eq!(kept[0].path, "C:/Downloads/ready.zip");
+        assert_eq!(kept[1].path, "C:/Downloads/again.zip");
+    }
+
+    #[test]
+    fn queue_does_not_grow_past_the_jobs_cap() {
+        let saved = (0..(JOBS_KEEP + 5))
+            .map(|index| saved_job(&format!("C:/Downloads/{index}.zip"), DownloadJobState::Done))
+            .collect();
+        assert_eq!(restorable(saved, |_| true).len(), JOBS_KEEP);
+    }
+
+    #[test]
+    fn restore_assigns_fresh_ids_and_clears_errors() {
+        let mut jobs = Jobs::default();
+        let mut first = saved_job("C:/Downloads/a.zip", DownloadJobState::Done);
+        first.error = Some("старая ошибка".into());
+        let second = saved_job("C:/Downloads/b.zip", DownloadJobState::Done);
+        assert_eq!(first.id, second.id, "в файле id могли совпасть");
+
+        merge_restored(&mut jobs, vec![first, second]);
+
+        let snapshot = jobs.snapshot();
+        assert_eq!(snapshot.len(), 2);
+        assert_ne!(snapshot[0].id, snapshot[1].id, "id выданы заново");
+        assert!(snapshot.iter().all(|job| job.error.is_none()));
+    }
+
+    #[test]
+    fn restore_respects_the_jobs_cap() {
+        let mut jobs = Jobs::default();
+        let saved = (0..(JOBS_KEEP + 3))
+            .map(|index| saved_job(&format!("C:/Downloads/{index}.zip"), DownloadJobState::Done))
+            .collect();
+        merge_restored(&mut jobs, saved);
+        assert_eq!(jobs.snapshot().len(), JOBS_KEEP);
+    }
+
+    #[test]
+    fn ack_removes_the_done_job_at_that_path() {
+        let mut jobs = Jobs::default();
+        let path = Path::new("C:/Downloads/mod.zip");
+        let other = Path::new("C:/Downloads/other.zip");
+        jobs.start(path, None, None);
+        jobs.finish(path, Ok(())).unwrap();
+        jobs.start(other, None, None);
+        jobs.finish(other, Ok(())).unwrap();
+
+        assert!(ack_done(&mut jobs, path));
+        assert_eq!(jobs.ready().len(), 1);
+        assert_eq!(jobs.ready()[0].path, other.display().to_string());
+        assert!(!ack_done(&mut jobs, path), "повторно убирать нечего");
+    }
+
+    #[test]
+    fn ack_does_not_hide_a_running_download() {
+        let mut jobs = Jobs::default();
+        let path = Path::new("C:/Downloads/mod.zip");
+        jobs.start(path, None, None);
+        assert!(!ack_done(&mut jobs, path));
+        assert_eq!(jobs.downloading().len(), 1);
+    }
+
+    #[test]
+    fn session_close_keeps_done_archives_only() {
+        let mut jobs = Jobs::default();
+        let done_zip = Path::new("C:/Downloads/ready.zip");
+        let done_png = Path::new("C:/Downloads/preview.png");
+        let failed_zip = Path::new("C:/Downloads/broken.zip");
+        let running_zip = Path::new("C:/Downloads/running.zip");
+        for path in [done_zip, done_png, failed_zip, running_zip] {
+            jobs.start(path, None, None);
+        }
+        jobs.finish(done_zip, Ok(())).unwrap();
+        jobs.finish(done_png, Ok(())).unwrap();
+        jobs.finish(failed_zip, Err("нет файла".into())).unwrap();
+
+        keep_done_archives(&mut jobs);
+
+        assert_eq!(jobs.snapshot().len(), 1);
+        assert_eq!(jobs.ready()[0].path, done_zip.display().to_string());
     }
 
     #[test]

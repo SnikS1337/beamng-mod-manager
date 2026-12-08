@@ -1328,6 +1328,7 @@ mod tests {
             fetcher: fetcher.clone(),
             service,
             matches: Arc::new(MatchDecisionStore::new(None, system_clock())),
+            preferences: Arc::new(bmm_domain::preferences::PreferenceStore::new(None)),
             previews: Arc::new(RemoteImageCache::new(
                 state.paths.root().join("search-previews"),
             )),

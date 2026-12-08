@@ -31,6 +31,7 @@
     searchDecide,
     searchOpenCheck,
     searchPagePreview,
+    searchPrefer,
     searchPreview,
     searchRetrySource,
     searchStart,
@@ -559,6 +560,11 @@
           expectedSizeBytes: listing.sizeBytes,
         },
       });
+      // Загрузка удалась: сайт подошёл для этого запроса — запоминаем выбор.
+      // Это только подсказка ранжированию, на поиск и установку не влияет.
+      if (!browseKind && submitted) {
+        void searchPrefer(submitted, listing.source).catch(() => {});
+      }
     } catch {
       // В браузере окна загрузки нет — открываем страницу объявления, а не offer.url.
       await openLink(listing.url);

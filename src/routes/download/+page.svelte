@@ -20,6 +20,7 @@
     incomingInspect,
     incomingInstall,
     incomingRemoveSource,
+    type ExpectedCardDto,
     type IncomingArchiveDto,
     type IncomingItemDto,
     type IncomingTicket,
@@ -35,6 +36,7 @@
   import { formatSize, plural } from "#lib/features/garage/format.js";
   import { safeExternalUrl } from "#lib/url.js";
   import {
+    downloadAck,
     downloadBatch,
     downloadBatchGoto,
     downloadClose,
@@ -339,8 +341,10 @@
    * иначе — снова страница, пока что-то качается, иначе окно закрывается.
    */
   async function finishReview(discard = true): Promise<void> {
+    const job = reviewing;
     resetArchive(discard);
     reviewing = null;
+    if (discard && job?.path) void downloadAck(job.path).catch(() => {});
     if (queue.length > 0) {
       pump();
       return;
@@ -350,6 +354,26 @@
       return;
     }
     await close();
+  }
+
+  /**
+   * Карточка, с которой сравниваем содержимое архива. Только подсказка: даже при
+   * несовпадении установку не блокируем — человек видит причину и решает сам.
+   */
+  function expectedCard(request: DownloadRequest | null): ExpectedCardDto | null {
+    if (!request?.modName) return null;
+    const origin = request.origin;
+    return {
+      title: request.modName,
+      fileName: origin?.expectedFileName ?? null,
+      sizeBytes: origin?.expectedSizeBytes ?? null,
+    };
+  }
+
+  function validationTitle(status: string): string {
+    if (status === "mismatch") return "Возможно, это не тот мод";
+    if (status === "possible") return "Проверьте, тот ли это мод";
+    return "Не удалось сверить архив с карточкой";
   }
 
   async function prepare(job: DownloadJob): Promise<void> {
@@ -363,7 +387,7 @@
     status = "Проверяем архив";
     detail = "Смотрим структуру, опасные пути и подозрительные файлы.";
     try {
-      const [found] = await incomingInspect([path]);
+      const [found] = await incomingInspect([path], expectedCard(job.request ?? context));
       if (!checks.isCurrent(token)) {
         if (found) void incomingDiscard(found.workDir).catch(() => {});
         return;
@@ -440,6 +464,7 @@
     // больше не показывать эту версию, и идём дальше.
     if (sameAsInstalled(found)) {
       void incomingDiscard(found.workDir).catch(() => {});
+      void downloadAck(found.source).catch(() => {});
       sameInBatch = [
         ...sameInBatch.filter((entry) => entry.pageUrl !== request.pageUrl),
         request,
@@ -501,6 +526,7 @@
   function discardCollected(): void {
     for (const entry of collected) {
       if (entry.archive.workDir) void incomingDiscard(entry.archive.workDir).catch(() => {});
+      void downloadAck(entry.archive.source).catch(() => {});
     }
     collected = [];
   }
@@ -539,6 +565,7 @@
       for (const entry of collected) {
         if (wholeArchiveInstalled(entry.archive.items, installedFiles) && !entry.archive.problem) {
           void incomingRemoveSource(entry.archive.source).catch(() => {});
+          void downloadAck(entry.archive.source).catch(() => {});
         }
       }
       if (tickets.length > 0) {
@@ -643,6 +670,7 @@
       const installedFiles = new Set(tickets.map((ticket) => ticket.fileName.toLowerCase()));
       if (tickets.length > 0 && mayRemoveSource(archive.items, installedFiles, failures.length)) {
         void incomingRemoveSource(archive.source).catch(() => {});
+        void downloadAck(archive.source).catch(() => {});
       }
       if (tickets.length > 0) {
         await emit("download://installed", {
@@ -1078,6 +1106,21 @@
                 <b>{entry.request.modName}</b>
                 <small class="file">{archiveBaseName(entry.archive.source)}</small>
               </div>
+              {#if entry.archive.validation && entry.archive.validation.status !== "matched"}
+                <div
+                  class="validation"
+                  class:strong={entry.archive.validation.status === "mismatch"}
+                  role="status"
+                >
+                  <b>{validationTitle(entry.archive.validation.status)}</b>
+                  {#each entry.archive.validation.reasons as reason}
+                    <small>{reason}</small>
+                  {/each}
+                  {#if entry.archive.validation.observedTitles.length > 0}
+                    <small>В архиве: {entry.archive.validation.observedTitles.join(", ")}</small>
+                  {/if}
+                </div>
+              {/if}
               {#if entry.archive.problem}
                 <p class="problem">{entry.archive.problem}</p>
               {:else}
@@ -1124,6 +1167,21 @@
           <b>{archiveTitle}</b>
           <span>{items.length} {plural(items.length, "мод", "мода", "модов")} · {formatSize(archiveSize)}</span>
         </div>
+        {#if archive.validation && archive.validation.status !== "matched"}
+          <div
+            class="validation"
+            class:strong={archive.validation.status === "mismatch"}
+            role="status"
+          >
+            <b>{validationTitle(archive.validation.status)}</b>
+            {#each archive.validation.reasons as reason}
+              <small>{reason}</small>
+            {/each}
+            {#if archive.validation.observedTitles.length > 0}
+              <small>В архиве: {archive.validation.observedTitles.join(", ")}</small>
+            {/if}
+          </div>
+        {/if}
         {#if archive.problem}
           <p class="problem">{archive.problem}</p>
           <button class="primary" type="button" onclick={() => void finishReview()}>Понятно</button>
@@ -1833,6 +1891,33 @@
 
   .ready-checks li::marker {
     color: var(--accent-brand);
+  }
+
+  .validation {
+    display: grid;
+    gap: 2px;
+    padding: 8px 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    background: var(--surface-2);
+  }
+
+  .validation b {
+    font-size: 12px;
+  }
+
+  .validation small {
+    color: var(--muted-foreground);
+    font-size: 11px;
+    line-height: 1.4;
+  }
+
+  .validation.strong {
+    border-color: var(--danger-soft);
+  }
+
+  .validation.strong b {
+    color: var(--danger);
   }
 
   .problem {

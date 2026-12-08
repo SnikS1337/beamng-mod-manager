@@ -37,6 +37,16 @@ impl AppPaths {
         self.root.join("matches.json")
     }
 
+    /// Готовые, но ещё не установленные архивы: очередь переживает перезапуск.
+    pub fn download_queue(&self) -> PathBuf {
+        self.root.join("download-queue.json")
+    }
+
+    /// Выборы сайтов для запросов: подсказка ранжированию, переживает перезапуск.
+    pub fn ranking(&self) -> PathBuf {
+        self.root.join("ranking.json")
+    }
+
     pub fn previews(&self) -> PathBuf {
         self.root.join("previews")
     }
@@ -74,6 +84,11 @@ mod tests {
         assert_eq!(paths.settings(), paths.root().join("settings.json"));
         assert_eq!(paths.library(), paths.root().join("library.json"));
         assert_eq!(paths.matches(), paths.root().join("matches.json"));
+        assert_eq!(
+            paths.download_queue(),
+            paths.root().join("download-queue.json")
+        );
+        assert_eq!(paths.ranking(), paths.root().join("ranking.json"));
         assert_eq!(paths.previews(), paths.root().join("previews"));
         assert_eq!(
             paths.search_previews(),

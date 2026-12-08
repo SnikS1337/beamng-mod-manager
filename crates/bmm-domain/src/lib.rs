@@ -11,6 +11,7 @@ pub mod matches;
 pub mod matching;
 pub mod models;
 pub mod paths;
+pub mod preferences;
 pub mod pricing;
 pub mod settings;
 pub mod settings_store;

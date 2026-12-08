@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use bmm_domain::library::LibraryStore;
+use bmm_packs::card_validation::{self, CardValidationStatus, ExpectedCard as PackExpectedCard};
 use bmm_packs::fingerprint::{self, Fingerprint};
 use bmm_packs::incoming::{
     self, IncomingAnalysis, IncomingItem, IncomingKind, IncomingOptions, InstalledArchive,
@@ -60,11 +61,28 @@ pub struct SimilarModDto {
 
 #[derive(Debug, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
+pub struct CardValidationDto {
+    pub status: String,
+    pub reasons: Vec<String>,
+    pub observed_titles: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpectedCardDto {
+    pub title: String,
+    pub file_name: Option<String>,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
 pub struct IncomingArchiveDto {
     pub source: String,
     pub problem: Option<String>,
     pub work_dir: String,
     pub items: Vec<IncomingItemDto>,
+    pub validation: Option<CardValidationDto>,
 }
 
 #[derive(Debug, Deserialize, TS)]
@@ -113,11 +131,14 @@ pub struct IncomingTicketDto {
 pub async fn incoming_inspect(
     state: tauri::State<'_, Arc<AppState>>,
     paths: Vec<String>,
+    expected_card: Option<ExpectedCardDto>,
 ) -> Result<Vec<IncomingArchiveDto>, AppError> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || inspect_paths(&state, &paths))
-        .await
-        .map_err(|error| AppError::new("task", error.to_string()))?
+    tauri::async_runtime::spawn_blocking(move || {
+        inspect_paths(&state, &paths, expected_card.as_ref())
+    })
+    .await
+    .map_err(|error| AppError::new("task", error.to_string()))?
 }
 
 #[tauri::command]
@@ -247,7 +268,11 @@ fn discard_allowed(root: &Path, path: &Path) -> bool {
             .any(|part| matches!(part, std::path::Component::ParentDir))
 }
 
-fn inspect_paths(state: &AppState, paths: &[String]) -> Result<Vec<IncomingArchiveDto>, AppError> {
+fn inspect_paths(
+    state: &AppState,
+    paths: &[String],
+    expected_card: Option<&ExpectedCardDto>,
+) -> Result<Vec<IncomingArchiveDto>, AppError> {
     let _guard = state.load_guard();
     let installer = installer_for(state)?;
     let installed = installed_archives(state, &installer);
@@ -278,7 +303,7 @@ fn inspect_paths(state: &AppState, paths: &[String]) -> Result<Vec<IncomingArchi
                 }
             }
         }
-        result.push(to_dto(analysis));
+        result.push(to_dto(analysis, expected_card));
     }
     Ok(result)
 }
@@ -420,12 +445,37 @@ fn cleanup_incoming(root: &Path) {
     }
 }
 
-fn to_dto(analysis: IncomingAnalysis) -> IncomingArchiveDto {
+fn to_dto(
+    analysis: IncomingAnalysis,
+    expected_card: Option<&ExpectedCardDto>,
+) -> IncomingArchiveDto {
+    let validation = expected_card.map(|expected| {
+        let result = card_validation::validate(
+            &PackExpectedCard {
+                title: &expected.title,
+                file_name: expected.file_name.as_deref(),
+                size_bytes: expected.size_bytes,
+            },
+            &analysis.items,
+        );
+        CardValidationDto {
+            status: match result.status {
+                CardValidationStatus::Matched => "matched",
+                CardValidationStatus::Possible => "possible",
+                CardValidationStatus::Mismatch => "mismatch",
+                CardValidationStatus::Unverified => "unverified",
+            }
+            .to_string(),
+            reasons: result.reasons,
+            observed_titles: result.observed_titles,
+        }
+    });
     IncomingArchiveDto {
         source: analysis.source.display().to_string(),
         problem: analysis.problem,
         work_dir: analysis.work_dir.display().to_string(),
         items: analysis.items.into_iter().map(item_dto).collect(),
+        validation,
     }
 }
 
@@ -884,7 +934,7 @@ mod tests {
             .iter()
             .map(|path| path.display().to_string())
             .collect();
-        let result = inspect_paths(&state, &paths).unwrap();
+        let result = inspect_paths(&state, &paths, None).unwrap();
         assert_eq!(result.len(), 3, "каждый архив получил ответ");
         // Битый архив — одна заблокированная строка с одной причиной, а не тишина.
         let broken_item = &result[0].items[0];
@@ -908,7 +958,7 @@ mod tests {
             paths.push(path.display().to_string());
         }
 
-        let result = inspect_paths(&state, &paths).unwrap();
+        let result = inspect_paths(&state, &paths, None).unwrap();
 
         assert_eq!(result.len(), 12, "ни один архив не потерялся");
         for archive in &result {
@@ -1240,7 +1290,7 @@ mod tests {
         let source = temp.path().join("new.zip");
         make_zip(&source, b"body");
 
-        let archives = inspect_paths(&state, &[source.display().to_string()]).unwrap();
+        let archives = inspect_paths(&state, &[source.display().to_string()], None).unwrap();
         let archive = serde_json::to_value(&archives[0]).unwrap();
         let item = &archive["items"][0];
         assert!(ts_union("unions.ts", "IncomingKind").contains(item["kind"].as_str().unwrap()));
@@ -1350,7 +1400,7 @@ mod tests {
         let (temp, state) = setup();
         let source = temp.path().join("new.zip");
         make_zip(&source, b"body");
-        let found = inspect_paths(&state, &[source.display().to_string()]).unwrap();
+        let found = inspect_paths(&state, &[source.display().to_string()], None).unwrap();
         assert!(found[0].problem.is_none(), "{:?}", found[0].problem);
         let item = &found[0].items[0];
         let results = install_items(
@@ -1893,5 +1943,42 @@ mod tests {
             assert!(results[0].backup_id.is_some());
         }
         assert_eq!(installer.list_backups("dummy.zip").len(), 2);
+    }
+
+    #[test]
+    fn incoming_dto_exposes_advisory_card_validation() {
+        let item = IncomingItem {
+            zip_path: PathBuf::from("C:/mods/renamed.zip"),
+            file_name: "renamed.zip".to_string(),
+            size: 100,
+            title: "BMW M8 Competition v1.0".to_string(),
+            kind: IncomingKind::New,
+            replaces: None,
+            replaces_enabled: false,
+            replaces_sub_folder: None,
+            repacked: false,
+            blocked: false,
+            warnings: false,
+            findings: Vec::new(),
+            content: std::collections::HashSet::from(["vehicles/bmw_m8".to_string()]),
+            similar_to: None,
+        };
+        let analysis = IncomingAnalysis {
+            source: PathBuf::from("C:/mods/renamed.zip"),
+            items: vec![item],
+            problem: None,
+            work_dir: PathBuf::from("C:/temp/work"),
+        };
+        let expected = ExpectedCardDto {
+            title: "BMW M8 Competition".to_string(),
+            file_name: Some("bmw_m8.zip".to_string()),
+            size_bytes: Some(100),
+        };
+
+        let dto = to_dto(analysis, Some(&expected));
+
+        let validation = dto.validation.expect("validation должна быть заполнена");
+        assert_eq!(validation.status, "matched");
+        assert!(!validation.reasons.is_empty());
     }
 }

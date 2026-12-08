@@ -10,7 +10,7 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bmm_domain::models::{Listing, OfferKind};
 use serde::Deserialize;
@@ -326,12 +326,45 @@ struct DetailFailure {
     reason: String,
 }
 
+/// Время поиска по ближайшему рангу: без интерполяции, только измеренные значения.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Latency {
+    p50_ms: u64,
+    p95_ms: u64,
+    max_ms: u64,
+}
+
+/// Перцентили по ближайшему рангу. Пустой набор — нули, один замер — он же во всех
+/// трёх полях. Nearest-rank выбран намеренно: на нескольких замерах интерполяция
+/// выдавала бы «гладкий» p95, которого в реальности не было.
+fn latency(samples: &[u64]) -> Latency {
+    if samples.is_empty() {
+        return Latency::default();
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let at = |percent: u64| {
+        let rank = (percent as f64 / 100.0 * sorted.len() as f64).ceil() as usize;
+        sorted[rank.clamp(1, sorted.len()) - 1]
+    };
+    Latency {
+        p50_ms: at(50),
+        p95_ms: at(95),
+        max_ms: sorted[sorted.len() - 1],
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CaseResult {
     name: String,
     query: String,
     cards: usize,
     listings: usize,
+    /// Сколько занял сам поиск по сохранённым страницам.
+    search_ms: u64,
+    /// Сколько источников опрошено и сколько из них не ответило.
+    source_queries: usize,
+    source_errors: usize,
     precision_hits: usize,
     precision_slots: usize,
     recall_hits: usize,
@@ -399,6 +432,14 @@ struct Metrics {
     known_details: usize,
     ready_details: usize,
     unknown_details: usize,
+    /// Время поиска по всем случаям: p50, p95 и максимум.
+    p50_ms: u64,
+    p95_ms: u64,
+    max_ms: u64,
+    /// Сколько источников опрошено и сколько не ответило.
+    source_queries: usize,
+    source_errors: usize,
+    source_error_rate: f64,
     max_per_source: usize,
 }
 
@@ -473,10 +514,20 @@ impl fmt::Display for Report {
             metrics.known_details,
             metrics.unknown_details
         )?;
+        writeln!(
+            form,
+            "время поиска: p50={} ms, p95={} ms, max={} ms",
+            metrics.p50_ms, metrics.p95_ms, metrics.max_ms
+        )?;
+        writeln!(
+            form,
+            "источники: запросов={}, ошибок={} ({:.4})",
+            metrics.source_queries, metrics.source_errors, metrics.source_error_rate
+        )?;
         for case in &self.cases {
             writeln!(
                 form,
-                "  {}: precision@10={:.4}, recall URL={:.4}, recall групп={:.4}, MRR={:.4}, ложных склеек={}, page binding={:.4}, detail={}/{}",
+                "  {}: precision@10={:.4}, recall URL={:.4}, recall групп={:.4}, MRR={:.4}, ложных склеек={}, page binding={:.4}, detail={}/{}, поиск={} ms, ошибок источников={}/{}",
                 case.name,
                 case.precision_at_10(),
                 case.recall(),
@@ -485,7 +536,10 @@ impl fmt::Display for Report {
                 case.predicted_pairs.saturating_sub(case.correct_pairs),
                 case.page_binding(),
                 case.ready_details,
-                case.known_details
+                case.known_details,
+                case.search_ms,
+                case.source_errors,
+                case.source_queries
             )?;
         }
         Ok(())
@@ -514,6 +568,10 @@ fn metrics(cases: &[CaseResult], max_per_source: usize) -> Metrics {
     let listings = cases.iter().map(|case| case.listings).sum();
     let known_details = cases.iter().map(|case| case.known_details).sum();
     let ready_details = cases.iter().map(|case| case.ready_details).sum();
+    let samples: Vec<u64> = cases.iter().map(|case| case.search_ms).collect();
+    let latency = latency(&samples);
+    let source_queries: usize = cases.iter().map(|case| case.source_queries).sum();
+    let source_errors: usize = cases.iter().map(|case| case.source_errors).sum();
     Metrics {
         cases: cases.len(),
         precision_at_10: ratio(precision_hits, precision_slots),
@@ -547,6 +605,12 @@ fn metrics(cases: &[CaseResult], max_per_source: usize) -> Metrics {
         known_details,
         ready_details,
         unknown_details: cases.iter().map(|case| case.unknown_details.len()).sum(),
+        p50_ms: latency.p50_ms,
+        p95_ms: latency.p95_ms,
+        max_ms: latency.max_ms,
+        source_queries,
+        source_errors,
+        source_error_rate: ratio(source_errors, source_queries),
         max_per_source,
     }
 }
@@ -598,8 +662,16 @@ fn run_case_with_fetcher(
         None,
     );
     let cancel = AtomicBool::new(false);
+    let started = Instant::now();
     let response: SearchResponse = service.search(&case.query, &cancel, None);
+    let search_ms = started.elapsed().as_millis() as u64;
     let mut harness_issues = Vec::new();
+    let source_queries = response.sources.len();
+    let source_errors = response
+        .sources
+        .iter()
+        .filter(|report| report.status != SourceStatus::Ok)
+        .count();
 
     let relevant: HashSet<&str> = case.relevant.iter().map(String::as_str).collect();
     let found_keys: HashSet<String> = response.listings.iter().map(listing_key).collect();
@@ -784,6 +856,9 @@ fn run_case_with_fetcher(
         query: case.query.clone(),
         cards: response.cards.len(),
         listings: response.listings.len(),
+        search_ms,
+        source_queries,
+        source_errors,
         precision_hits,
         precision_slots,
         recall_hits,
@@ -1063,6 +1138,10 @@ fn print_baseline(report: &Report) {
         println!("\n[{}] запрос: {}", case.name, case.query);
         println!("  источники: {}", case.sources.join("; "));
         println!("  карточек={}, listings={}", case.cards, case.listings);
+        println!(
+            "  поиск={} ms, ошибок источников={}/{}",
+            case.search_ms, case.source_errors, case.source_queries
+        );
         for card in &case.ranking {
             println!(
                 "  {:>2}. [{}] {} — {}",
@@ -1181,6 +1260,22 @@ mod tests {
     fn fixture_qrels() -> Qrels {
         let text = read_fixture(&fixtures_root(), "search/cases.json").expect("qrels benchmark");
         serde_json::from_str(&text).expect("корректный JSON qrels")
+    }
+
+    #[test]
+    fn latency_percentiles_use_nearest_rank() {
+        let durations = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let summary = latency(&durations);
+        assert_eq!(summary.p50_ms, 5);
+        assert_eq!(summary.p95_ms, 10);
+        assert_eq!(summary.max_ms, 10);
+
+        let one = latency(&[7]);
+        assert_eq!(one.p50_ms, 7);
+        assert_eq!(one.p95_ms, 7);
+
+        let empty = latency(&[]);
+        assert_eq!((empty.p50_ms, empty.p95_ms, empty.max_ms), (0, 0, 0));
     }
 
     #[test]

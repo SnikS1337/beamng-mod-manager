@@ -55,6 +55,14 @@ export async function downloadJobs(): Promise<DownloadJob[]> {
   return invoke<DownloadJob[]>("download_jobs");
 }
 
+/**
+ * Архив установлен или человек от него отказался: убрать его из очереди,
+ * которая переживает закрытие окна и перезапуск программы.
+ */
+export async function downloadAck(path: string): Promise<void> {
+  if (isTauri()) await invoke("download_ack", { path });
+}
+
 /** Оборвать идущие загрузки: человек решил выйти из программы. */
 export async function downloadCancelAll(): Promise<void> {
   if (isTauri()) await invoke("download_cancel_all");

@@ -7,6 +7,7 @@ import SearchPage from "./+page.svelte";
 const ipc = vi.hoisted(() => ({
   listenSearch: vi.fn(),
   searchStart: vi.fn(),
+  searchPrefer: vi.fn(),
   downloadOpen: vi.fn(),
   openExternal: vi.fn(),
   libraryLoad: vi.fn(),
@@ -16,6 +17,7 @@ vi.mock("#lib/ipc/search.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("#lib/ipc/search.js")>()),
   listenSearch: ipc.listenSearch,
   searchStart: ipc.searchStart,
+  searchPrefer: ipc.searchPrefer,
 }));
 vi.mock("#lib/ipc/download.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("#lib/ipc/download.js")>()),
@@ -77,6 +79,25 @@ async function show(item: SearchListing): Promise<void> {
   await tick();
 }
 
+/** Начать поиск и показать его результат — для проверки записи выбора сайта. */
+async function showSearched(item: SearchListing, query = "bmw m8"): Promise<void> {
+  const target = document.createElement("div");
+  document.body.append(target);
+  apps.push(mount(SearchPage, { target }));
+  await tick();
+  await vi.waitFor(() => expect(ipc.listenSearch).toHaveBeenCalled());
+  const input = document.querySelector("input") as HTMLInputElement;
+  input.value = query;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  document
+    .querySelector("form")!
+    .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await vi.waitFor(() => expect(ipc.searchStart).toHaveBeenCalled());
+  const handler = ipc.listenSearch.mock.calls[0][0] as (event: SearchEvent) => void;
+  handler({ requestId: 1, phase: "done", cards: [card(item)], sources: [], error: null });
+  await tick();
+}
+
 function button(text: string): HTMLButtonElement | undefined {
   return Array.from(document.querySelectorAll("button")).find(
     (item) => item.textContent?.trim() === text,
@@ -89,6 +110,7 @@ beforeEach(() => {
   document.body.replaceChildren();
   ipc.listenSearch.mockResolvedValue(() => {});
   ipc.searchStart.mockResolvedValue(undefined);
+  ipc.searchPrefer.mockResolvedValue(undefined);
   ipc.downloadOpen.mockResolvedValue(undefined);
   ipc.openExternal.mockResolvedValue(undefined);
   ipc.libraryLoad.mockResolvedValue({ gameVersion: null, mods: [] });
@@ -187,5 +209,23 @@ describe("действия выдачи поиска", () => {
     button("Скачать")!.click();
     await vi.waitFor(() => expect(ipc.openExternal).toHaveBeenCalledWith(item.url));
     expect(ipc.openExternal).not.toHaveBeenCalledWith("https://mods.to/download/425874");
+  });
+
+  it("удачная загрузка запоминает сайт для запроса", async () => {
+    const item = listing();
+    await showSearched(item, "bmw m8");
+
+    button("Скачать")!.click();
+    await vi.waitFor(() => expect(ipc.searchPrefer).toHaveBeenCalledWith("bmw m8", "modhub"));
+  });
+
+  it("неудачное открытие окна не записывает выбор сайта", async () => {
+    const item = listing();
+    ipc.downloadOpen.mockRejectedValueOnce(new Error("нет окна"));
+    await showSearched(item, "bmw m8");
+
+    button("Скачать")!.click();
+    await vi.waitFor(() => expect(ipc.openExternal).toHaveBeenCalled());
+    expect(ipc.searchPrefer).not.toHaveBeenCalled();
   });
 });

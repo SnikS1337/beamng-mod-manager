@@ -220,6 +220,7 @@
             problem: errorText(reason, "Не удалось проверить архив."),
             workDir: "",
             items: [],
+            validation: null,
           },
           downloaded,
         );

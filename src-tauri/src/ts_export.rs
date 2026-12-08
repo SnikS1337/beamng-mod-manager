@@ -47,15 +47,17 @@ fn declarations(cfg: &Config) -> Vec<String> {
     };
     use crate::commands::downloads::DownloadReady;
     use crate::commands::incoming::{
-        IncomingArchiveDto, IncomingFindingDto, IncomingInstallRequest, IncomingInstallResult,
-        IncomingItemDto, IncomingTicketDto, SimilarModDto,
+        CardValidationDto, ExpectedCardDto, IncomingArchiveDto, IncomingFindingDto,
+        IncomingInstallRequest, IncomingInstallResult, IncomingItemDto, IncomingTicketDto,
+        SimilarModDto,
     };
     use crate::commands::library::{
         ArchiveDto, BindingDto, BulkToggleResult, CompatDto, DeletedTicketDto, DuplicateDto,
         FilterCounts, LibrarySnapshot, ModCardDto, ModDetails, ToggleResult, VersionRowDto,
     };
     use crate::commands::search::{
-        ImageCacheDto, OfferDto, SearchCardDto, SearchEventDto, SearchListingDto, SearchSourceDto,
+        ImageCacheDto, OfferDto, SearchCardDto, SearchEventDto, SearchLearningDto,
+        SearchListingDto, SearchSourceDto,
     };
     use crate::commands::settings::SettingsDto;
     use crate::commands::updates::{
@@ -83,6 +85,8 @@ fn declarations(cfg: &Config) -> Vec<String> {
         AppUpdateDto::decl(cfg),
         IncomingFindingDto::decl(cfg),
         SimilarModDto::decl(cfg),
+        CardValidationDto::decl(cfg),
+        ExpectedCardDto::decl(cfg),
         IncomingItemDto::decl(cfg),
         IncomingArchiveDto::decl(cfg),
         IncomingInstallRequest::decl(cfg),
@@ -93,6 +97,7 @@ fn declarations(cfg: &Config) -> Vec<String> {
         SearchCardDto::decl(cfg),
         SearchSourceDto::decl(cfg),
         SearchEventDto::decl(cfg),
+        SearchLearningDto::decl(cfg),
         CompatDto::decl(cfg),
         DuplicateDto::decl(cfg),
         ModCardDto::decl(cfg),

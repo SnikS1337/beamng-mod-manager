@@ -3,6 +3,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { mockAddInstalled } from "./library";
 
 import type {
+  ExpectedCardDto,
   IncomingArchiveDto,
   IncomingFindingDto,
   IncomingInstallRequest,
@@ -12,6 +13,8 @@ import type {
 } from "./generated.js";
 
 export type {
+  CardValidationDto,
+  ExpectedCardDto,
   IncomingArchiveDto,
   IncomingFindingDto,
   IncomingInstallRequest,
@@ -35,9 +38,12 @@ export function archiveBaseName(path: string): string {
   return path.split(/[\\/]/).pop() ?? path;
 }
 
-export async function incomingInspect(paths: string[]): Promise<IncomingArchiveDto[]> {
+export async function incomingInspect(
+  paths: string[],
+  expectedCard: ExpectedCardDto | null = null,
+): Promise<IncomingArchiveDto[]> {
   if (isTauri()) {
-    return invoke<IncomingArchiveDto[]>("incoming_inspect", { paths });
+    return invoke<IncomingArchiveDto[]>("incoming_inspect", { paths, expectedCard });
   }
   return paths.map(mockArchive);
 }
@@ -181,6 +187,7 @@ function mockArchive(path: string): IncomingArchiveDto {
     problem: null,
     workDir: `mock-incoming-${Date.now()}-${Math.floor(Math.random() * 100000)}`,
     items,
+    validation: null,
   };
 }
 

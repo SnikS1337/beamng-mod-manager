@@ -6,6 +6,7 @@ import type {
   ImageCache,
   SearchCard,
   SearchEvent,
+  SearchLearning,
   SearchListing,
   SearchSource,
 } from "./generated.js";
@@ -15,6 +16,7 @@ export type {
   ImageCache,
   SearchCard,
   SearchEvent,
+  SearchLearning,
   SearchListing,
   SearchOffer,
   SearchSource,
@@ -113,6 +115,57 @@ export async function imageCacheClear(): Promise<ImageCache> {
 }
 
 const mockImageCache: ImageCache = { bytes: 87 * 1024 * 1024, limitBytes: 300 * 1024 * 1024 };
+
+/** Локальное обучение ранжированию в браузере: та же модель, что и в программе. */
+const mockLearning: SearchLearning = { enabled: true, queries: 0, choices: 0 };
+const mockLearningChoices = new Map<string, Map<string, number>>();
+
+/** Включено ли локальное обучение ранжированию и сколько запомнено. */
+export async function searchLearning(): Promise<SearchLearning> {
+  if (!isTauri()) return { ...mockLearning };
+  return invoke<SearchLearning>("search_learning");
+}
+
+/** Включить или выключить обучение. Выключенное не запоминает новые выборы. */
+export async function searchLearningSet(enabled: boolean): Promise<SearchLearning> {
+  if (!isTauri()) {
+    mockLearning.enabled = enabled;
+    return { ...mockLearning };
+  }
+  return invoke<SearchLearning>("search_learning_set", { enabled });
+}
+
+/** Забыть все локальные выборы: порядок снова только по релевантности. */
+export async function searchLearningReset(): Promise<SearchLearning> {
+  if (!isTauri()) {
+    for (const choices of mockLearningChoices.values()) {
+      mockLearning.choices -= [...choices.values()].reduce((sum, value) => sum + value, 0);
+    }
+    mockLearningChoices.clear();
+    mockLearning.queries = 0;
+    mockLearning.choices = 0;
+    return { ...mockLearning };
+  }
+  return invoke<SearchLearning>("search_learning_reset");
+}
+
+/** Человек скачал мод из выдачи: запомнить сайт для этого запроса. */
+export async function searchPrefer(query: string, source: string): Promise<void> {
+  if (!isTauri()) {
+    if (!mockLearning.enabled) return;
+    const key = query.trim().toLowerCase().split(/\s+/).join(" ");
+    const site = source.trim().toLowerCase();
+    if (!key || !site) return;
+    const choices = mockLearningChoices.get(key) ?? new Map<string, number>();
+    const had = mockLearningChoices.has(key);
+    choices.set(site, (choices.get(site) ?? 0) + 1);
+    mockLearningChoices.set(key, choices);
+    mockLearning.choices += 1;
+    if (!had) mockLearning.queries += 1;
+    return;
+  }
+  await invoke("search_prefer", { query, source });
+}
 
 /** «Пройти проверку» сайта из поиска: окно открывает выдачу этого сайта. */
 export async function searchOpenCheck(source: string, query: string): Promise<boolean> {

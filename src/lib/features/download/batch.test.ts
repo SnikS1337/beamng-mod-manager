@@ -41,7 +41,7 @@ function item(fileName: string, extra: Partial<IncomingItemDto> = {}): IncomingI
 }
 
 function archive(items: IncomingItemDto[], problem: string | null = null): IncomingArchiveDto {
-  return { source: "C:/Downloads/a.zip", workDir: "C:/work", problem, items };
+  return { source: "C:/Downloads/a.zip", workDir: "C:/work", problem, items, validation: null };
 }
 
 describe("обновление пачкой", () => {

@@ -91,13 +91,17 @@ export type IncomingFindingDto = { severity: FindingSeverity, code: string, mess
 
 export type SimilarModDto = { fileName: string, title: string, };
 
+export type CardValidationDto = { status: string, reasons: Array<string>, observedTitles: Array<string>, };
+
+export type ExpectedCardDto = { title: string, fileName: string | null, sizeBytes: number | null, };
+
 export type IncomingItemDto = { zipPath: string, fileName: string, size: number, title: string, kind: IncomingKind, replaces: string | null, replacesEnabled: boolean, replacesSubFolder: string | null, locked: boolean, repacked: boolean, blocked: boolean, warnings: boolean, findings: Array<IncomingFindingDto>,
 /**
  * Похоже, такая машина уже стоит другим модом.
  */
 similarTo: SimilarModDto | null, };
 
-export type IncomingArchiveDto = { source: string, problem: string | null, workDir: string, items: Array<IncomingItemDto>, };
+export type IncomingArchiveDto = { source: string, problem: string | null, workDir: string, items: Array<IncomingItemDto>, validation: CardValidationDto | null, };
 
 export type IncomingInstallRequest = { zipPath: string, fileName: string, replaces: string | null, allowWarnings: boolean,
 /**
@@ -136,6 +140,16 @@ export type SearchSource = { id: string, displayName: string, status: SearchSour
 reach: SiteReach | null, };
 
 export type SearchEvent = { requestId: number, phase: SearchPhase, cards: Array<SearchCard>, sources: Array<SearchSource>, error: string | null, };
+
+export type SearchLearning = { enabled: boolean,
+/**
+ * Сколько запросов запомнено.
+ */
+queries: number,
+/**
+ * Сколько выборов всего записано.
+ */
+choices: number, };
 
 export type CompatDto = { modFor: string | null, game: string | null, text: string | null, differs: boolean, };
 
